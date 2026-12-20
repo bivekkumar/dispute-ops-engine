@@ -11,6 +11,6 @@ flowchart TD
     P["GET /outlook/ping"] --> OC["OutlookClient.ping()"]
     SS["GET /sync/status"] --> ST["sync_status()"] --> DB[("PostgreSQL")]
     R["POST /run"] --> F["OutlookClient.fetch()"]
-    F --> RT["pipeline.run_thread()<br/>once per thread"]
+    F --> RT["pipeline.run_threads()<br/>threads overlap"]
     RT --> OUT["RunResponse"]
 ```

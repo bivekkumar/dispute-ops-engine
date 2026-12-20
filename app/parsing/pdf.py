@@ -1,7 +1,13 @@
-"""Get text out of a PDF. Pages that are pictures (scans) are read by a vision model."""
+"""Get text out of a PDF, cheapest way first, one page at a time.
+
+1. The text layer already inside the PDF.
+2. For a scanned page, Tesseract on this computer.
+3. If Tesseract is not confident, the vision model.
+"""
 
 from __future__ import annotations
 
+import asyncio
 import base64
 
 import openai
@@ -9,7 +15,8 @@ import pymupdf
 from pydantic import BaseModel, ConfigDict
 
 from app.config import Settings
-from app.extraction.prompts import VISION_PROMPT
+from app.parsing.prompts import VISION_PROMPT
+from app.parsing.tesseract import run_tesseract
 from app.shared.llm import ask
 from app.shared.security import Gate
 
@@ -17,7 +24,9 @@ from app.shared.security import Gate
 MIN_TEXT = 10
 DPI = 200
 VISION_MODEL = "gpt-4o"
-# Vision costs money per page, so each document gets at most this many.
+# Below this average confidence (0 to 100), Tesseract's reading is not trusted.
+MIN_CONFIDENCE = 70
+# Reading scans is slow or costs money, so each document gets at most this many.
 MAX_SCANNED_PAGES = 40
 
 
@@ -33,7 +42,8 @@ async def read_pdf(
 ) -> tuple[str, int]:
     """Return the text of a PDF and the number of pages that could NOT be read.
 
-    ``force_vision`` reads every page as a picture, for text that came out garbled.
+    ``force_vision`` reads every page with the vision model, skipping the text layer
+    and Tesseract, for text that came out garbled.
     """
     try:
         document = pymupdf.open(stream=data, filetype="pdf")
@@ -54,7 +64,14 @@ async def read_pdf(
                 unread += 1
                 continue
             scans += 1
-            picture = base64.b64encode(page.get_pixmap(dpi=DPI).tobytes("png")).decode()
+            png = page.get_pixmap(dpi=DPI).tobytes("png")
+            if not force_vision:
+                # In a separate thread, so other work carries on meanwhile.
+                found, confidence = await asyncio.to_thread(run_tesseract, png)
+                if len(found) > MIN_TEXT and confidence >= MIN_CONFIDENCE:
+                    texts.append(found)
+                    continue
+            picture = base64.b64encode(png).decode()
             try:
                 answer = await ask(
                     gate,

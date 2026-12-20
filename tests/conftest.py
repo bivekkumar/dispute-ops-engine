@@ -12,6 +12,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 
 from app import config
 from app.extraction import rules, schema
+from app.parsing import pdf as pdf_reader
 from app.shared import email, llm, outlook
 
 OWN_ACCOUNT = rules.OUR_ACCOUNTS[0]
@@ -48,7 +49,7 @@ class FakeModel:
     ) -> None:
         """Choose what the fake model will answer."""
         # The tools the pretend supervisor will call, in order.
-        self.plan = ["extract_disputes"] * extract + ["draft_reply"] * reply
+        self.plan = ["parse_documents", "extract_disputes"] * extract + ["draft_reply"] * reply
         self.garbled = garbled
         self.records = records or []
         self.later_records = later_records
@@ -154,6 +155,12 @@ def conversation(
     )
     bundle = email.ConversationBundle(conversation_id="c1", subject="Synthetic", messages=[message])
     return outlook.FetchedConversation(bundle=bundle, documents=documents)
+
+
+@pytest.fixture(autouse=True)
+def no_tesseract(monkeypatch):
+    """By default Tesseract finds nothing, whether or not it is installed here."""
+    monkeypatch.setattr(pdf_reader, "run_tesseract", lambda _picture: ("", 0.0))
 
 
 @pytest.fixture

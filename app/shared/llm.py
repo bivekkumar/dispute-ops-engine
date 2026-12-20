@@ -24,7 +24,8 @@ def chat_model(name: str, settings: Settings) -> ChatOpenAI:
     """Create the LangChain chat model. Tests replace this function with a fake."""
     return ChatOpenAI(
         model=name,
-        temperature=0,
+        # 0 gives the steadiest answers. Newer models may reject the setting, so only gpt-4 gets it.
+        temperature=0 if name.startswith("gpt-4") else None,
         base_url=settings.llm_base_url,
         api_key=settings.llm_api_key or "unset",
         max_retries=2,

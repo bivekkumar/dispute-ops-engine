@@ -21,11 +21,11 @@ from app.shared.outlook import FetchedConversation
 from app.shared.security import Gate
 from app.supervisor.prompts import SUPERVISOR_PROMPT
 from app.supervisor.state import SupervisorState
-from app.supervisor.tools import TOOLS, run_extraction
+from app.supervisor.tools import TOOLS, run_extraction, run_parsing
 
 MODEL = "gpt-4o-mini"
 # The most times the supervisor may think about one thread.
-MAX_TURNS = 4
+MAX_TURNS = 5
 TURN_LIMIT = "turn limit reached"
 
 
@@ -59,9 +59,12 @@ async def supervise(email: FetchedConversation, gate: Gate, config: RunnableConf
     unusable = last in (llm.UNUSABLE, TURN_LIMIT)
     if unusable:
         source = "fallback"
-    # Rule: if the supervisor failed, or the text looks like an injection, always extract.
-    if not state.get("extracted") and (unusable or gate.injection_suspected):
-        state.update(await run_extraction(email, gate, config))
+    # Rule: always extract if the supervisor failed, the text looks like an injection,
+    # or it parsed the documents and then forgot to extract.
+    if not state.get("extracted") and (unusable or gate.injection_suspected or state.get("parsed")):
+        if not state.get("parsed"):
+            state.update(await run_parsing(email, gate, config))
+        state.update(await run_extraction(email, state["documents"], state["warnings"], gate, config))
         source = "fallback" if unusable else "safety rule"
     # Rule: suspicious text is never answered, even if the draft was written first.
     if gate.injection_suspected:

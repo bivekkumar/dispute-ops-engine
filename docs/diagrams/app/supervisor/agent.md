@@ -11,13 +11,15 @@ flowchart TD
     B --> L["turn_limit()"]
     L --> G["gate_middleware()"]
     G --> M{"model chooses"}
+    M -->|parse_documents| P2["parsing"]
     M -->|extract_disputes| E["extraction"]
     M -->|draft_reply| R["reply agent"]
+    P2 --> L
     E --> L
     R --> L
     M -->|done| C{"safety rules"}
     L -->|over MAX_TURNS| C
-    C -->|failed, out of turns or suspicious, not extracted| X["run_extraction()"]
+    C -->|failed, suspicious or parsed only, not extracted| X["run_parsing() if needed<br/>run_extraction()"]
     C -->|suspicious| D["drop the draft"]
     C --> V["save_draft()"]
     X --> V

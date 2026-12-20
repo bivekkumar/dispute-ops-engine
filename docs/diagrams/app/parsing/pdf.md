@@ -1,8 +1,8 @@
-# `app/extraction/pdf.py`
+# `app/parsing/pdf.py`
 
-Text out of PDFs, with vision for scans.
+Text out of PDFs: text layer, then Tesseract, then vision.
 
-Source: [app/extraction/pdf.py](../../../../app/extraction/pdf.py)
+Source: [app/parsing/pdf.py](../../../../app/parsing/pdf.py)
 
 ```mermaid
 flowchart TD
@@ -15,7 +15,10 @@ flowchart TD
     B -->|yes| SK["skip"]
     B -->|no| L{"under MAX_SCANNED_PAGES?"}
     L -->|no| U
-    L -->|yes| V["llm.ask(Transcript) with page picture"]
+    L -->|yes| TS["tesseract.run_tesseract()"]
+    TS --> C{"confidence at least MIN_CONFIDENCE?"}
+    C -->|yes| K
+    C -->|no| V["llm.ask(Transcript) with page picture"]
     V -->|ok| K
     V -->|failed| U
     K --> OUT["text, unread pages"]

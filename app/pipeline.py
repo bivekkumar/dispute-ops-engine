@@ -1,7 +1,8 @@
-"""Hand one email thread to the supervisor and collect the result."""
+"""Hand email threads to the supervisor and collect the results."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -11,12 +12,13 @@ from pydantic import BaseModel
 from app.config import Settings
 from app.shared.outlook import FetchedConversation, OutlookClient
 from app.shared.security import Gate
+from app.shared.stages import Stages, together
 from app.supervisor.agent import supervise
 
 log = logging.getLogger("app")
 
-# How many parts of a long thread are extracted at the same time.
-MAX_PARALLEL = 3
+# How many threads are in progress at the same time.
+MAX_THREADS = 3
 
 
 # The outcome for one email thread.
@@ -35,7 +37,10 @@ class ConversationResult(BaseModel):
 
 
 async def run_thread(
-    email: FetchedConversation, settings: Settings, mail: OutlookClient | None = None
+    email: FetchedConversation,
+    settings: Settings,
+    mail: OutlookClient | None = None,
+    stages: Stages | None = None,
 ) -> tuple[ConversationResult, list[dict[str, Any]]]:
     """Give one thread to the supervisor. Returns the result and the kept records.
 
@@ -45,8 +50,7 @@ async def run_thread(
     result = ConversationResult(conversation_id=bundle.conversation_id, subject=bundle.subject, status="failed")
     gate = Gate()
     config = {
-        "configurable": {"settings": settings, "mail": mail},
-        "max_concurrency": MAX_PARALLEL,
+        "configurable": {"settings": settings, "mail": mail, "stages": stages or Stages()},
         "recursion_limit": 40,
     }
     try:
@@ -76,3 +80,18 @@ async def run_thread(
         result.status = "empty"
     return result, kept
 
+
+async def run_threads(
+    emails: list[FetchedConversation], settings: Settings, mail: OutlookClient | None = None
+) -> list[ConversationResult]:
+    """Process several threads, overlapping parsing and extraction. Results keep the order given."""
+    stages = Stages()
+    slots = asyncio.Semaphore(MAX_THREADS)
+
+    async def one(email: FetchedConversation) -> ConversationResult:
+        """Wait for a free slot, then run the thread."""
+        async with slots:
+            result, _ = await run_thread(email, settings, mail, stages)
+            return result
+
+    return await together([one(email) for email in emails])

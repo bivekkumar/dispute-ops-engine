@@ -21,15 +21,16 @@ def test_real_langchain_requests(settings, monkeypatch):
     def server(request):
         """Answer like the OpenAI API would."""
         body = json.loads(request.content)
+        assert ("temperature" in body) == body["model"].startswith("gpt-4")
         requests.append(body)
         shape = body.get("response_format", {}).get("json_schema", {}).get("name")
         names = [t["function"]["name"] for t in body.get("tools", [])]
         done = sum(m["role"] == "tool" for m in body["messages"])
         message = {"role": "assistant", "content": None}
         if "draft_reply" in names:
-            # The supervisor: extract, then reply, then stop.
-            if done < 2:
-                name = ["extract_disputes", "draft_reply"][done]
+            # The supervisor: parse, extract, reply, then stop.
+            if done < 3:
+                name = ["parse_documents", "extract_disputes", "draft_reply"][done]
                 call = {"name": name, "arguments": "{}"}
                 message["tool_calls"] = [{"id": f"s{done}", "type": "function", "function": call}]
             else:
@@ -46,10 +47,19 @@ def test_real_langchain_requests(settings, monkeypatch):
             200, json={"id": "1", "object": "chat.completion", "created": 0, "model": "m", "choices": [choice]}
         )
 
+    build = llm.chat_model
+
     def fake_model(name, _settings):
         """The real class, talking to the fake server."""
         client = httpx.AsyncClient(transport=httpx.MockTransport(server))
-        return ChatOpenAI(model=name, api_key="test", base_url="http://test/v1", http_async_client=client)
+        real = build(name, _settings)
+        return ChatOpenAI(
+            model=name,
+            temperature=real.temperature,
+            api_key="test",
+            base_url="http://test/v1",
+            http_async_client=client,
+        )
 
     monkeypatch.setattr(llm, "chat_model", fake_model)
 
@@ -61,6 +71,7 @@ def test_real_langchain_requests(settings, monkeypatch):
     assert all(r["response_format"]["json_schema"]["strict"] for r in requests if "response_format" in r)
     tools = {t["function"]["name"]: t["function"] for r in requests for t in r.get("tools", [])}
     # LangGraph fills in the state; the supervisor gives no arguments at all.
+    assert tools["parse_documents"]["parameters"]["properties"] == {}
     assert tools["extract_disputes"]["parameters"]["properties"] == {}
     assert tools["draft_reply"]["parameters"]["properties"] == {}
     assert all(r["parallel_tool_calls"] is False for r in requests if "draft_reply" in str(r.get("tools")))

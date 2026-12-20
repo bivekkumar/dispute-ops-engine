@@ -28,8 +28,3 @@ Fields:
 - bank_account_number, ifsc_code: the account that received the money.
 - district_name, address: district in the FIR, and complainant's address.
 - bank_complaint_number: the bank's own complaint number."""
-
-VISION_PROMPT = (
-    "Transcribe all text in this document image exactly as it appears, including tables "
-    "and stamps. Do not summarise or leave anything out."
-)

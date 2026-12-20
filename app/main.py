@@ -23,7 +23,7 @@ from app.config import (
     scheduler_enabled,
 )
 from app.extraction.rules import CLIENT_SLUG
-from app.pipeline import ConversationResult, run_thread
+from app.pipeline import ConversationResult, run_threads
 from app.shared.outlook import OutlookClient, OutlookError
 from app.sync.db import make_engine
 from app.sync.service import run_scheduler, sync_status, utcnow
@@ -154,7 +154,7 @@ async def run(request: RunRequest | None = None) -> RunResponse:
         except OutlookError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-        results = [(await run_thread(c, settings, client))[0] for c in conversations]
+        results = await run_threads(conversations, settings, client)
 
     return RunResponse(
         mailbox=settings.outlook.mailbox,

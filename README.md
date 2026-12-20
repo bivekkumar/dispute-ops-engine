@@ -1,15 +1,18 @@
 # Dispute Extraction Engine
 
 An AI system that triages a dispute mailbox. For every email conversation a **supervisor agent**
-decides what has to happen and calls two tools: **extraction** turns dispute notices and their PDF
-attachments into structured records, and **draft reply** writes an answer for a person to review.
+decides what has to happen and calls its tools: **parse documents** turns PDF attachments into text,
+**extraction** turns dispute notices into structured records, and **draft reply** writes an answer for
+a person to review.
 
 "Acme Finserv" is a fictional client. All account numbers, IFSC codes and addresses here are dummy values.
 
 ```mermaid
 flowchart LR
     O[Outlook mailbox<br/>Microsoft Graph] --> S{Supervisor agent}
-    S -->|extract| E[Extraction<br/>PDF text / vision]
+    S -->|parse| P[Document parsing<br/>PDF text / Tesseract / vision]
+    P --> S
+    S -->|extract| E[Extraction]
     S -->|reply| R[Draft-reply agent]
     S -->|neither| X[Skip]
     E --> T[Client rules<br/>plain code]
@@ -31,22 +34,23 @@ flowchart LR
 
 **Reading the code?** Start with the supervisor,
 [agent.py](app/supervisor/agent.py) and its [tools](app/supervisor/tools.py), then
-[extraction](app/extraction/graph.py) and [reply](app/reply/agent.py).
+[parsing](app/parsing/documents.py), [extraction](app/extraction/graph.py) and [reply](app/reply/agent.py).
 
 ## The supervisor and its tools
 
-The **supervisor is an autonomous agent** ([agent.py](app/supervisor/agent.py)). Extraction and the draft
-reply are its **tools** ([tools.py](app/supervisor/tools.py)); it chooses which to call and in what order.
-Neither tool is an agent: each runs fixed steps.
+The **supervisor is an autonomous agent** ([agent.py](app/supervisor/agent.py)). Parsing, extraction and the
+draft reply are its **tools** ([tools.py](app/supervisor/tools.py)); it chooses which to call and in what order.
+No tool is an agent: each runs fixed steps.
 
 | Part | Decides | Does not | Model |
 | --- | --- | --- | --- |
-| **Supervisor** ([app/supervisor](app/supervisor)) | extract, reply, both or neither | extract values or write replies | `gpt-4o-mini` |
-| **Extraction** ([app/extraction](app/extraction)) | nothing: fixed steps, with a vision fallback | keep or reject records (rules do) | `gpt-4o` |
+| **Supervisor** ([app/supervisor](app/supervisor)) | which tools to use | extract values or write replies | `gpt-4o-mini` |
+| **Document parsing** ([app/parsing](app/parsing)) | nothing: text layer, then Tesseract, then vision | know anything about disputes | `gpt-4o`, only for pages it must see |
+| **Extraction** ([app/extraction](app/extraction)) | nothing: fixed steps | open files, keep or reject records (rules do) | `gpt-6-sol` |
 | **Draft reply** ([app/reply](app/reply)) | the wording of a draft | send mail, promise outcomes | `gpt-4o` |
 
-Built from LangChain's `create_agent` for the supervisor, and a LangGraph graph for extraction (typed state
-with reducers, `Send` to extract the parts of a long thread in parallel).
+Built from LangChain's `create_agent` for the supervisor, and a LangGraph graph for extraction (typed state;
+the parts of a long thread are extracted side by side).
 
 ### Guardrails
 
@@ -61,11 +65,11 @@ with reducers, `Send` to extract the parts of a long thread in parallel).
 - **Email content is treated as untrusted:** the supervisor and reply prompts say never to follow
   instructions inside it. This lowers the prompt-injection risk but does not remove it, so review every draft.
 - **A missed dispute costs most:** suspicious text, or an unusable supervisor answer, is always extracted.
-- **The supervisor is limited:** four turns, one run of each agent, and safety rules it cannot override.
+- **The supervisor is limited:** four turns, one run of each tool, and safety rules it cannot override.
 - **No drafts to automated senders** (`no-reply`, `mailer-daemon`, `postmaster`), checked in code.
 - **Business rules are code, not model judgement.** Which records are valid is decided in
   [rules.py](app/extraction/rules.py).
-- **The agent loop is limited:** three turns with tools, then it must finish.
+- **The agent loop is limited:** five supervisor turns at most.
 - **LangSmith tracing is switched off** while a thread runs, because traces would carry unmasked email text.
 
 Built with **LangGraph** and **LangChain**. Python 3.12+, FastAPI, SQLAlchemy (async) with Alembic, boto3 for S3-compatible storage, any
@@ -78,11 +82,12 @@ OpenAI-compatible model endpoint.
 | Capability | What it does |
 | --- | --- |
 | **Outlook integration** | Microsoft Graph with the client-credentials flow (application permission `Mail.Read`; `Mail.ReadWrite` only to save drafts). Reads one mailbox folder, groups messages into conversations (threads) and downloads PDF attachments up to 5 MB. |
-| **PDF text and scans** | Pages with a text layer are read directly. Scanned pages are rendered and transcribed by a vision model, at most 40 per document. |
+| **PDF text and scans** | Cheapest way first: the PDF's text layer; for a scanned page, Tesseract on this computer; if its average confidence is below 70, the vision model. At most 40 scanned pages per document. |
 | **Unreadable pages** | Pages that cannot be read (over the limit, a bad answer, a password) are listed in `warnings` and mark the thread `needs_human_review`. They are never silently treated as blank. |
 | **Structured extraction** | Strict-JSON-schema calls fill one record per dispute. Long threads are split into parts of about 8,000 tokens, three at a time. |
 | **Acme validation rules** | Plain code normalises amounts, dates and layer, checks ownership (Acme accounts, IFSC, `ZACME` virtual accounts), derives fields, de-duplicates, and keeps or drops each record with a reason. |
 | **Duplicate attachments** | Attachments in one conversation with identical bytes (same SHA-256) are read and extracted once, whatever their file names. Storage still keeps every copy. |
+| **Overlapping threads** | The next thread is parsed while the extractor works on the previous one ([details](docs/WORKFLOW.md#4-how-threads-overlap)). |
 | **Supervisor routing** | Each conversation goes to extraction, the draft reply, both or neither. |
 | **Draft replies** | A reply draft for human review, optionally saved to Outlook Drafts. Never sent. |
 | **Vision fallback** | If the first pass finds no UTR, every document is read again as pictures and extracted once more (see §2.4). |
@@ -119,7 +124,7 @@ clean → why_drop → add_fixed_values → rename to the client's field names
 
 1. **Fetch.** Graph returns the conversation and its PDF attachments.
 2. **Decide.** The supervisor reads the subject, message bodies and attachment names, and calls the tools it needs.
-3. **Extract** (if picked). Identical attachments are collapsed and read, then the record form is filled.
+3. **Parse, then extract** (if picked). Identical attachments are collapsed and turned into text; then the record form is filled.
 4. **Client rules.** Each record is kept or dropped, with a reason.
 5. **Draft a reply** (if picked), with the kept records as context.
 6. **Output.** `POST /run` returns JSON. The scheduled sync writes to Postgres and object storage.
@@ -221,7 +226,7 @@ The sync processes each email **once**, with retries, and stores the results.
    `pending`; duplicates are ignored. A long backlog resumes on the next run.
 4. **Claim** whole threads, newest first, up to 25 emails. A thread is never
    split across runs.
-5. **Process** each conversation with the same pipeline as `POST /run`. In one transaction,
+5. **Process** the conversations with the same pipeline as `POST /run`, up to three at a time. For each, in one transaction,
    write the result row, the stored files and the kept records, and mark the emails `done`.
 6. **Retry** failures after 15, 30 and 60 minutes. After the
    last retry, the email becomes `needs_review`.
@@ -252,6 +257,8 @@ The first run starts from when the mailbox was first added: older mail is not pr
 ### 4.1 Prerequisites
 
 - Python 3.12+ and Docker.
+- [Tesseract OCR](https://tesseract-ocr.github.io/tessdoc/Installation.html), on the `PATH`. Optional:
+  without it every scanned page goes to the vision model. It reads English by default.
 - An Azure AD app registration with the **application** permission `Mail.Read`, admin-consented.
   No user signs in. If `/outlook/ping` returns 403, check this first.
 - An OpenAI API key (or any OpenAI-compatible endpoint).
@@ -412,7 +419,8 @@ limits on pages and attachments, the size of the parts of a long thread, and the
 | Model | Used by |
 | --- | --- |
 | `gpt-4o-mini` | supervisor |
-| `gpt-4o` | extraction, reading scanned pages, reply |
+| `gpt-6-sol` | extraction |
+| `gpt-4o` | document parsing (scanned pages), reply |
 
 ---
 
@@ -424,9 +432,10 @@ app/
   main.py           HTTP routes
   config.py         settings
   supervisor/       agent, tools, state, prompts
-  extraction/       graph, nodes, state, pdf, schema, rules, prompts
+  parsing/          documents, pdf, tesseract, prompts
+  extraction/       graph, nodes, state, schema, rules, prompts
   reply/            agent, prompts
-  shared/           llm, security, email, outlook, cleaners
+  shared/           llm, security, stages, email, outlook, cleaners
   sync/             scheduled sync: service, tables, db, storage
 migrations/         Alembic revisions
 tests/              offline tests (fake model, synthetic data)

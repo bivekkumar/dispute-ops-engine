@@ -8,9 +8,12 @@ from dataclasses import replace
 import pytest
 from conftest import OWN_ACCOUNT, FakeModel, conversation, record
 
+from app import pipeline
 from app.extraction import nodes
-from app.pipeline import run_thread
+from app.parsing import documents as parsing
+from app.pipeline import run_thread, run_threads
 from app.supervisor.agent import MAX_TURNS, TURN_LIMIT
+from app.supervisor.tools import run_extraction, run_parsing
 from app.sync.service import process_for_sync
 
 GOOD = record(utr="111111111111", bank_account_number=OWN_ACCOUNT, dispute_amount=("Rs. 500/-", 500.0))
@@ -31,7 +34,7 @@ def test_extract_only(settings, use_model):
     assert result.records[0]["utrRrn"] == "111111111111"
     assert result.records[0]["disputeAmount"] == 500.0
     assert result.draft_reply is None
-    assert model.calls == ["supervisor", "extract", "supervisor"]
+    assert model.calls == ["supervisor", "supervisor", "extract", "supervisor"]
 
 
 def test_extract_then_reply(settings, use_model):
@@ -40,7 +43,7 @@ def test_extract_then_reply(settings, use_model):
 
     result = run(conversation(), settings)
 
-    assert model.calls == ["supervisor", "extract", "supervisor", "reply", "supervisor"]
+    assert model.calls == ["supervisor", "supervisor", "extract", "supervisor", "reply", "supervisor"]
     assert result.draft_reply.startswith("Thank you")
 
 
@@ -80,7 +83,7 @@ def test_unusable_supervisor_answer_still_extracts(settings, use_model, problem)
 def test_supervisor_cannot_loop_for_ever(settings, use_model):
     """It is stopped after a few turns, and each agent runs once."""
     model = use_model(FakeModel(records=[GOOD]))
-    model.plan = ["extract_disputes"] * 10
+    model.plan = ["parse_documents"] + ["extract_disputes"] * 10
 
     result = run(conversation(), settings)
 
@@ -118,7 +121,7 @@ def test_no_utr_reads_again_with_vision_and_extracts_again(settings, use_model):
 
     result = run(conversation(), settings)
 
-    assert model.calls == ["supervisor", "extract", "vision", "extract", "supervisor"]
+    assert model.calls == ["supervisor", "supervisor", "extract", "vision", "extract", "supervisor"]
     assert len(result.records) == 1
     assert result.dropped == []
 
@@ -129,7 +132,7 @@ def test_vision_with_nothing_new_does_not_extract_again(settings, use_model):
 
     result = run(conversation(), settings)
 
-    assert model.calls == ["supervisor", "extract", "vision", "supervisor"]
+    assert model.calls == ["supervisor", "supervisor", "extract", "vision", "supervisor"]
     assert [d["reason"] for d in result.dropped] == ["missing_utr"]
 
 
@@ -161,7 +164,7 @@ def test_scanned_page_is_read_by_vision(settings, use_model):
 
     run(conversation(attachment=""), settings)
 
-    assert model.calls == ["supervisor", "vision", "extract", "supervisor"]
+    assert model.calls == ["supervisor", "vision", "supervisor", "extract", "supervisor"]
 
 
 def test_unread_pages_ask_for_a_person(settings, use_model):
@@ -226,3 +229,64 @@ def test_a_crash_inside_extraction_fails_the_thread(settings, use_model):
 
     assert result.status == "failed"
     assert result.error == "RuntimeError"
+
+
+def test_next_thread_is_read_while_the_first_is_extracted(settings, use_model, monkeypatch):
+    """Parsing and the extractor work at the same time, on different threads."""
+    use_model(FakeModel(extract=False))
+    order: list[str] = []
+
+    async def slow_read(data, gate, settings, *, force_vision=False):
+        """Note when OCR starts and ends."""
+        order.append("ocr start")
+        await asyncio.sleep(0.05)
+        order.append("ocr end")
+        return "text", 0
+
+    async def slow_ask(gate, settings, model, answer_type, prompt, text):
+        """Note when the extractor starts and ends."""
+        order.append("extract start")
+        await asyncio.sleep(0.2)
+        order.append("extract end")
+        return answer_type(disputes=[])
+
+    async def extraction_only(email, gate, config):
+        """Skip the supervisor's model, so both threads arrive in a fixed order."""
+        parsed = await run_parsing(email, gate, config)
+        state = await run_extraction(email, parsed["documents"], parsed["warnings"], gate, config)
+        return {**state, "routing": {}}
+
+    monkeypatch.setattr(parsing, "read_pdf", slow_read)
+    monkeypatch.setattr(nodes, "ask", slow_ask)
+    monkeypatch.setattr(pipeline, "supervise", extraction_only)
+
+    results = asyncio.run(run_threads([conversation(), conversation()], settings))
+
+    assert [r.status for r in results] == ["empty", "empty"]
+    # Thread 2 is read before thread 1's extraction is over, and each worker takes turns.
+    assert order.index("ocr start", 1) < order.index("extract end")
+    for stage in ("ocr", "extract"):
+        steps = [step for step in order if step.startswith(stage)]
+        assert steps == [f"{stage} start", f"{stage} end"] * (len(steps) // 2)
+
+
+def test_extraction_is_refused_until_the_documents_are_parsed(settings, use_model):
+    """The extractor never opens files; the supervisor has to parse first."""
+    model = use_model(FakeModel(records=[GOOD]))
+    model.plan = ["extract_disputes", "parse_documents", "extract_disputes"]
+
+    result = run(conversation(), settings)
+
+    assert model.calls == ["supervisor", "supervisor", "supervisor", "extract", "supervisor"]
+    assert len(result.records) == 1
+
+
+def test_parsed_but_not_extracted_is_extracted_anyway(settings, use_model):
+    """A forgotten extraction would lose a dispute."""
+    model = use_model(FakeModel(records=[GOOD]))
+    model.plan = ["parse_documents"]
+
+    result = run(conversation(), settings)
+
+    assert len(result.records) == 1
+    assert result.routing["source"] == "safety rule"

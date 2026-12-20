@@ -35,8 +35,9 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 from app.config import SchedulerSettings, Settings, SyncSettings, load_sync_settings
 from app.extraction.rules import CLIENT_SLUG, EXTRA_FIELD_NAMES
-from app.pipeline import run_thread
+from app.pipeline import MAX_THREADS, run_thread
 from app.shared.outlook import FetchedConversation, MessagePage, OutlookClient
+from app.shared.stages import Stages, together
 from app.sync.storage import ObjectStore, S3ObjectStore, StorageError, save_conversation_files
 from app.sync.tables import (
     EMAIL_STATUSES,
@@ -124,10 +125,13 @@ def kept_row(
 
 
 async def process_for_sync(
-    email: FetchedConversation, settings: Settings, mail: OutlookClient | None = None
+    email: FetchedConversation,
+    settings: Settings,
+    mail: OutlookClient | None = None,
+    stages: Stages | None = None,
 ) -> Processed:
     """Run one thread through the agents, and put the answer in the form the sync saves."""
-    result, kept = await run_thread(email, settings, mail)
+    result, kept = await run_thread(email, settings, mail, stages)
     return Processed(
         status=result.status,
         result=result.model_dump(mode="json"),
@@ -296,6 +300,8 @@ class SyncService:
     clock: Clock = utcnow
     #: Identifies this process in ``sync_state.lock_owner`` (a run adds its own token).
     owner_base: str = field(default_factory=lambda: f"{socket.gethostname()}:{os.getpid()}")
+    #: Threads are processed side by side, but write to the database one at a time.
+    writing: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     # -- small helpers ------------------------------------------------------
 
@@ -683,14 +689,14 @@ class SyncService:
     ) -> None:
         """Fetch one thread, process it and save the outcome."""
         if not conversation_id:
-            async with self.engine.begin() as conn:
+            async with self.writing, self.engine.begin() as conn:
                 await self._fail(conn, group, outcome="failed", kind="no_conversation_id", report=report)
             return
         try:
             fetched = await mail.fetch_conversation(conversation_id)
         except Exception as exc:  # noqa: BLE001 - recorded as this group's failure
             log.warning("fetch failed for a conversation: %s", _error_kind(exc))
-            async with self.engine.begin() as conn:
+            async with self.writing, self.engine.begin() as conn:
                 await self._fail(conn, group, outcome="failed", kind=f"fetch:{_error_kind(exc)}", report=report)
             return
 
@@ -699,7 +705,7 @@ class SyncService:
         gone = [e for e in group if e.graph_message_id not in present]
         live = [e for e in group if e.graph_message_id in present]
         if gone:
-            async with self.engine.begin() as conn:
+            async with self.writing, self.engine.begin() as conn:
                 for e in gone:
                     await conn.execute(
                         sa.update(emails)
@@ -720,7 +726,7 @@ class SyncService:
             processed = await self.processor(fetched, mail)
         except Exception as exc:  # noqa: BLE001 - recorded as this group's failure
             log.warning("processing failed for a conversation: %s", _error_kind(exc))
-            async with self.engine.begin() as conn:
+            async with self.writing, self.engine.begin() as conn:
                 await self._fail(conn, live, outcome="failed", kind=f"processing:{_error_kind(exc)}", report=report)
             return
 
@@ -728,14 +734,14 @@ class SyncService:
         # never reported as both done and failed.
         pending = RunReport(run_id=None)
         try:
-            async with self.engine.begin() as conn:
+            async with self.writing, self.engine.begin() as conn:
                 await self._finalize(conn, source_id, run_id, fetched, processed, live, pending)
             for name in ("done", "failed", "needs_review", "records_written"):
                 setattr(report, name, getattr(report, name) + getattr(pending, name))
         except Exception as exc:  # noqa: BLE001 - rolled back; recorded as failure
             log.warning("saving failed for a conversation: %s", _error_kind(exc))
             kind = "storage" if isinstance(exc, StorageError) else "save"
-            async with self.engine.begin() as conn:
+            async with self.writing, self.engine.begin() as conn:
                 await self._fail(conn, live, outcome="failed", kind=f"{kind}:{_error_kind(exc)}", report=report)
 
     async def _finalize(
@@ -897,11 +903,18 @@ class SyncService:
                     groups: dict[str | None, list[_Email]] = {}
                     for e in claimed:  # newest first, so groups are too
                         groups.setdefault(e.conversation_id, []).append(e)
-                    for conversation_id, group in groups.items():
-                        await self._renew(source_id, token, run_id)
-                        await self._process_group(
-                            mail, source_id, run_id, conversation_id, group, report
-                        )
+                    slots = asyncio.Semaphore(MAX_THREADS)
+
+                    async def one(conversation_id: str | None, group: list[_Email]) -> None:
+                        """Wait for a free slot, keep the lock alive, then run the thread."""
+                        async with slots:
+                            async with self.writing:
+                                await self._renew(source_id, token, run_id)
+                            await self._process_group(
+                                mail, source_id, run_id, conversation_id, group, report
+                            )
+
+                    await together([one(c, g) for c, g in groups.items()])
                 report.files_deleted = await self.sweep_retention()
                 bad = report.failed + report.needs_review
                 report.status = "completed" if bad == 0 else "partial"
@@ -1151,9 +1164,11 @@ async def sync_status(
 
 async def run_scheduler(settings: SyncSettings, stop: asyncio.Event) -> None:
     """The background job started by the API."""
+    stages = Stages()
+
     async def processor(fetched: FetchedConversation, mail: Any) -> Processed:
         """Send each thread through the agents."""
-        return await process_for_sync(fetched, settings.app, mail)
+        return await process_for_sync(fetched, settings.app, mail, stages)
 
     async with open_sync_service(settings, processor, tenant_slug=CLIENT_SLUG) as service:
         await service.run_forever(stop)
@@ -1169,9 +1184,11 @@ def main() -> None:
 
     async def _main() -> None:
         """The async part of main()."""
+        stages = Stages()
+
         async def processor(fetched: FetchedConversation, mail: Any) -> Processed:
             """Send each thread through the agents."""
-            return await process_for_sync(fetched, settings.app, mail)
+            return await process_for_sync(fetched, settings.app, mail, stages)
 
         async with open_sync_service(settings, processor, tenant_slug=CLIENT_SLUG) as service:
             if args.once:

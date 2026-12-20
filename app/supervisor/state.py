@@ -7,15 +7,20 @@ from typing import NotRequired
 from langchain.agents import AgentState
 
 from app.extraction.state import ExtractionResult
+from app.parsing.documents import ParsedDocument
 from app.shared.outlook import FetchedConversation
 from app.shared.security import Gate
 
 
 class SupervisorState(AgentState, ExtractionResult):
-    """``AgentState`` holds the chat; ``ExtractionResult`` holds kept, dropped and warnings."""
+    """``AgentState`` holds the chat; ``ExtractionResult`` holds kept and dropped."""
 
     email: FetchedConversation
     gate: Gate
+    # Written by parse_documents.
+    parsed: NotRequired[bool]
+    documents: NotRequired[list[ParsedDocument]]
+    warnings: NotRequired[list[str]]
     # Written by extract_disputes.
     extracted: NotRequired[bool]
     # Written by draft_reply.
