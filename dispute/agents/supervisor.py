@@ -16,7 +16,7 @@ from dispute.llm import ChatProvider, ModelSpec, StructuredOutputError
 from dispute.models import ConversationBundle
 
 # Limits on how much email text is sent to the model, to keep each call small and cheap.
-#: Per message, newest messages first.
+#: Characters per message, and how many of the most recent messages (oldest first).
 _MAX_BODY_CHARS = 4_000
 _MAX_MESSAGES = 6
 

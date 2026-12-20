@@ -21,7 +21,8 @@ flowchart TD
     SCH --> PS["process_for_sync()"]
     PC --> PR["_process()"]
     PS --> PR
-    PR --> ROUTE["supervisor.route()"]
+    PR --> GATE["security.SecureProvider<br/>wraps every model call"]
+    GATE --> ROUTE["supervisor.route()"]
     ROUTE -->|extract| EX["_extract()"]
     EX --> UD["unique_documents()"]
     UD --> ORC["extraction.orchestrate()"]

@@ -43,6 +43,12 @@ flowchart LR
 
 ### Guardrails
 
+- **Security gate on every model call** ([security.py](dispute/security.py)): size and image-type limits,
+  hidden characters removed, secrets (OTP, CVV, PIN, passwords, card numbers, API keys) deleted, personal
+  data (email, phone, Aadhaar, PAN) replaced with placeholders and restored afterwards, and prompt-injection
+  phrases flagged. A flagged thread is extracted, marked `needs_human_review` and gets no draft.
+  These are pattern rules: they miss things. Names, addresses, account numbers and UTRs are sent as they are,
+  and pictures of scanned pages cannot be checked before sending.
 - **Nothing is sent.** Drafts are returned in the result and, only if `SAVE_DRAFTS_TO_OUTLOOK=true`,
   saved to the Drafts folder.
 - **Email content is treated as untrusted:** the supervisor and reply prompts say never to follow

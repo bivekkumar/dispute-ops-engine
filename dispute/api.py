@@ -44,6 +44,7 @@ from dispute.extract import (
 from dispute.llm import OpenAICompatibleChatProvider
 from dispute.models import build_extraction_schema
 from dispute.outlook import FetchedConversation, FetchedDocument, OutlookClient, OutlookError
+from dispute.security import SecureProvider
 from dispute.sync import KeptRow, Processed, kept_row, run_scheduler, sync_status, utcnow
 from dispute.tenant import AcmeWrapper, RecordContext, apply_wrapper
 from dispute.tools import (
@@ -107,6 +108,8 @@ class ConversationResult(BaseModel):
     model_id: str | None = None
     cost_usd: float = 0.0
     error: str | None = None
+    #: What the security gate found: counts only, and whether a person should review.
+    security: dict[str, Any] | None = None
     #: The supervisor's decision: extract, reply, reason, source.
     routing: dict[str, Any] | None = None
     #: The draft reply (never sent), and what happened to it in Outlook:
@@ -197,7 +200,8 @@ async def _process(
     Extraction runs before the reply, so the reply can refer to what was found.
     """
     bundle = fetched.bundle
-    provider = _provider(settings)
+    # Every model call for this thread goes through the security gate.
+    provider = SecureProvider(_provider(settings))
     # Step 1: ask the supervisor what to do with this thread.
     try:
         decision = await route(provider, settings.model("supervisor"), bundle)
@@ -210,6 +214,10 @@ async def _process(
     if decision.reply and (latest is None or is_automated_sender(latest.sender)):
         decision = Route(decision.extract, False, "automated sender", decision.source)
 
+    # Suspicious text: still extract (never lose a dispute), but never draft a reply.
+    if provider.injection_suspected:
+        decision = Route(True, False, "possible prompt injection", decision.source)
+
     # Step 2: run extraction, if the supervisor asked for it.
     if decision.extract:
         result, kept = await _extract(fetched, settings, provider)
@@ -221,8 +229,10 @@ async def _process(
 
     # Step 3: draft a reply, if the supervisor asked for one.
     # A failed extraction is retried as a whole, so don't draft for it yet.
-    if decision.reply and result.status != "failed":
+    # Extraction reads the attachments, so it may only now have found an injection.
+    if decision.reply and result.status != "failed" and not provider.injection_suspected:
         await _reply(result, fetched, settings, provider, mail)
+    result.security = provider.report()
     return result, kept
 
 
@@ -240,7 +250,7 @@ async def _reply(
     result: ConversationResult,
     fetched: FetchedConversation,
     settings: Settings,
-    provider: OpenAICompatibleChatProvider,
+    provider: SecureProvider,
     mail: OutlookClient | None,
 ) -> None:
     """Run the draft-reply agent and add the draft to "result".
@@ -281,7 +291,7 @@ async def _reply(
 async def _extract(
     fetched: FetchedConversation,
     settings: Settings,
-    provider: OpenAICompatibleChatProvider,
+    provider: SecureProvider,
 ) -> tuple[ConversationResult, list[KeptRow]]:
     """Run the extraction agent, then apply the client's rules to what it found."""
     bundle = fetched.bundle

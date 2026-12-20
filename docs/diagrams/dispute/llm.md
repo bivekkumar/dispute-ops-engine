@@ -6,8 +6,10 @@ Source: [dispute/llm.py](../../../dispute/llm.py)
 
 ```mermaid
 flowchart TD
-    CALLERS["supervisor, reply, extract, ocr"] --> ST["OpenAICompatibleChatProvider.structured()"]
-    AGENT["extraction agent loop"] --> CV["OpenAICompatibleChatProvider.converse()"]
+    CALLERS["supervisor, reply, extract, ocr"] --> GATE["security.SecureProvider"]
+    GATE --> ST["OpenAICompatibleChatProvider.structured()"]
+    AGENT["extraction agent loop"] --> GATE
+    GATE --> CV["OpenAICompatibleChatProvider.converse()"]
     ST --> BK["build_request_kwargs()"]
     IMG["page images"] --> IP["image_part_to_content()"]
     IP --> ST
@@ -21,5 +23,4 @@ flowchart TD
     API -->|answer cut off| T["OutputTruncatedError"]
     API -->|input too big| L["InputTooLargeError"]
     API -->|chat reply| AT["AssistantTurn with ToolCall list"]
-    F["build_openai_compatible_provider()"] -.-> ST
 ```

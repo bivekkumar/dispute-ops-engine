@@ -10,7 +10,7 @@ from __future__ import annotations
 import base64
 import json
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 import openai
 from openai import AsyncOpenAI
@@ -208,10 +208,6 @@ def image_part_to_content(image: ImagePart) -> dict[str, Any]:
     }
 
 
-if TYPE_CHECKING:
-    from dispute.config import Settings
-
-
 class OpenAICompatibleChatProvider(ChatProvider):
     """The real adapter that calls OpenAI-style APIs."""
 
@@ -328,11 +324,3 @@ class OpenAICompatibleChatProvider(ChatProvider):
                 getattr(usage, "completion_tokens", None) if usage is not None else None
             ),
         )
-
-
-def build_openai_compatible_provider(settings: Settings) -> OpenAICompatibleChatProvider:
-    """Create a provider from the app settings."""
-    return OpenAICompatibleChatProvider(
-        base_url=settings.llm_base_url,
-        api_key=settings.llm_api_key,
-    )

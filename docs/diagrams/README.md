@@ -17,6 +17,7 @@ Start with the [end-to-end workflow](../WORKFLOW.md).
 | [dispute/models.py](dispute/models.md) | The shapes of the data that moves through the system. |
 | [dispute/ocr.py](dispute/ocr.md) | Gets text out of PDFs. |
 | [dispute/outlook.py](dispute/outlook.md) | Reads mail and saves drafts through Microsoft Graph. |
+| [dispute/security.py](dispute/security.md) | Checks everything sent to the AI model. |
 | [dispute/storage.py](dispute/storage.md) | Stores files and notes them in the database. |
 | [dispute/sync.py](dispute/sync.md) | The scheduled run, step by step. |
 | [dispute/tables.py](dispute/tables.md) | The database tables and how they link. |
@@ -27,6 +28,7 @@ Start with the [end-to-end workflow](../WORKFLOW.md).
 | [migrations/versions/0001_email_tracking.py](migrations/versions/0001_email_tracking.md) | The first database version. |
 | [migrations/versions/0002_dispute_records.py](migrations/versions/0002_dispute_records.md) | The second database version. |
 | [tests/conftest.py](tests/conftest.md) | Shared fake objects for the tests. |
+| [tests/test_security.py](tests/test_security.md) | Checks the security gate. |
 | [tests/test_routing.py](tests/test_routing.md) | Checks every supervisor route. |
 | [tests/test_outlook_drafts.py](tests/test_outlook_drafts.md) | Checks draft saving against a fake server. |
 | [tests/test_sync_wiring.py](tests/test_sync_wiring.md) | Checks that the sync gives the mailbox to the pipeline. |

@@ -47,6 +47,7 @@ flowchart TD
         DR["reply.py: draft_reply()"]
     end
 
+    SEC["security.py: SecureProvider<br/>limits, redact, mask, injection check"]
     LLM["llm.py: structured() / converse()"]
     MODEL["AI model endpoint"]
 
@@ -78,11 +79,12 @@ flowchart TD
     TN -->|kept and dropped records| PIPE
     PIPE -->|if reply: thread + kept records| DR
     DR -->|draft text| PIPE
-    RT --> LLM
-    OR --> LLM
-    OCR --> LLM
-    EX --> LLM
-    DR --> LLM
+    RT --> SEC
+    OR --> SEC
+    OCR --> SEC
+    EX --> SEC
+    DR --> SEC
+    SEC --> LLM
     LLM <--> MODEL
     PIPE -->|ConversationResult| JSON
     PIPE -->|Processed + KeptRow| SY
