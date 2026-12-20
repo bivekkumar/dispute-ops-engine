@@ -2,35 +2,37 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 
 import pymupdf
 import pytest
+from langchain_core.messages import AIMessage
 
-from dispute import api, config, llm, models, outlook, tenant
+from app import config
+from app.extraction import rules, schema
+from app.shared import email, llm, outlook
 
-OWN_ACCOUNT = tenant.OUR_ACCOUNTS[0]
+OWN_ACCOUNT = rules.OUR_ACCOUNTS[0]
+NESTED = {"transaction_amount", "dispute_amount", "transaction_date", "fir_date", "layer"}
 
 
 def record(**values: Any) -> dict[str, Any]:
     """Make one fake extracted record. Fields not given are empty."""
     out: dict[str, Any] = {
-        name: ({"raw": None, "value": None} if name in models.TYPED_FIELD_NAMES else None)
-        for name in models.StandardDisputeRecord.model_fields
+        name: ({"raw": None, "value": None} if name in NESTED else None) for name in schema.DisputeRecord.model_fields
     }
-    out.update({spec.name: None for spec in tenant.EXTRA_FIELDS})
     for name, value in values.items():
-        if name in models.TYPED_FIELD_NAMES:
-            value = {"raw": value[0], "value": value[1]}
-        out[name] = value
+        out[name] = {"raw": value[0], "value": value[1]} if name in NESTED else value
     return out
 
 
-class FakeProvider:
-    """A pretend AI model that returns answers we choose."""
+class FakeModel:
+    """A pretend AI model that returns answers we choose.
+
+    It stands in for LangChain's chat model and remembers what it was sent.
+    """
 
     def __init__(
         self,
@@ -38,79 +40,104 @@ class FakeProvider:
         extract: bool = True,
         reply: bool = False,
         records: list[dict[str, Any]] | None = None,
+        later_records: list[dict[str, Any]] | None = None,
+        turns: list[AIMessage] | None = None,
+        transcript: str = "scanned text",
         supervisor_error: Exception | None = None,
         reply_error: Exception | None = None,
     ) -> None:
         """Choose what the fake model will answer."""
         self.decision = {"extract": extract, "reply": reply, "reason": "scripted"}
         self.records = records or []
+        self.later_records = later_records
+        self.turns = list(turns or [])
+        self.transcript = transcript
         self.supervisor_error = supervisor_error
         self.reply_error = reply_error
         self.calls: list[str] = []
+        self.sent: list[Any] = []
 
-    async def structured(self, *, model, system_prompt, user_content, schema, images=()):
-        """Answer according to which agent is asking."""
-        if schema.__name__ == "_Decision":
+    def with_structured_output(self, answer_type, **_kwargs):
+        """Like LangChain: return something with ainvoke() that gives the answer type."""
+        fake = self
+
+        class Shaped:
+            """One fixed-shape question."""
+
+            async def ainvoke(self, messages):
+                """Answer according to which agent is asking."""
+                fake.sent.extend(messages)
+                return answer_type.model_validate(fake.answer(answer_type.__name__))
+
+        return Shaped()
+
+    def answer(self, asked: str) -> dict[str, Any]:
+        """The scripted answer for one kind of question."""
+        if asked == "Decision":
             self.calls.append("supervisor")
             if self.supervisor_error:
                 raise self.supervisor_error
-            data = self.decision
-        elif schema.__name__ == "_Reply":
+            return self.decision
+        if asked == "Draft":
             self.calls.append("reply")
             if self.reply_error:
                 raise self.reply_error
-            data = {"body": "Thank you, we have received your request."}
-        else:
-            self.calls.append("extract")
-            data = {"disputes": self.records}
-        parsed = llm.parse_structured_output(json.dumps(data), schema)
-        return llm.StructuredResult(data=parsed.model_dump(mode="json"), raw_text="", model=model.id)
+            return {"body": "Thank you, we have received your request."}
+        if asked == "Transcript":
+            self.calls.append("vision")
+            return {"text": self.transcript}
+        self.calls.append("extract")
+        records = self.records
+        if self.later_records is not None and self.calls.count("extract") > 1:
+            records = self.later_records
+        return {"disputes": records}
 
-    async def converse(self, *, model, messages, tools, tool_choice="auto"):
-        """Pretend the agent loop is finished."""
+    def bind_tools(self, _tools):
+        """Like LangChain: the model that is allowed to use tools."""
+        return self
+
+    async def ainvoke(self, messages):
+        """One agent turn."""
         self.calls.append("agent_turn")
-        return llm.AssistantTurn(
-            content="done",
-            tool_calls=(),
-            finish_reason="stop",
-            raw_message={"role": "assistant", "content": "done"},
-            model=model.id,
-        )
+        self.sent.extend(messages)
+        return self.turns.pop(0) if self.turns else AIMessage("done")
 
 
 def pdf(text: str) -> bytes:
-    """Create a small real PDF containing the text."""
+    """Create a small real PDF containing the text ("" gives a picture-only page)."""
     with pymupdf.open() as doc:
-        doc.new_page().insert_text((72, 72), text)
+        page = doc.new_page()
+        if text:
+            page.insert_text((72, 72), text)
+        else:
+            page.draw_rect(pymupdf.Rect(72, 72, 200, 200))
         return doc.tobytes()
 
 
 def conversation(
-    sender: str = "cyber.cell@example.test", *, with_pdf: bool = True
+    sender: str = "cyber.cell@example.test",
+    *,
+    body: str = "Please hold the funds and confirm.",
+    attachment: str | None = "Synthetic FIR: please hold the funds for this transaction.",
 ) -> outlook.FetchedConversation:
-    """Create a fake email thread."""
+    """Create a fake email thread. ``attachment`` is the PDF's text, or None for no PDF."""
     documents = {}
-    if with_pdf:
+    if attachment is not None:
         doc = outlook.FetchedDocument(
-            doc_id="m1::a1",
-            file_name="fir.pdf",
-            mime_type="application/pdf",
-            data=pdf("Synthetic FIR: please hold the funds for this transaction."),
+            doc_id="m1::a1", file_name="fir.pdf", mime_type="application/pdf", data=pdf(attachment)
         )
         documents[doc.doc_id] = doc
-    message = models.SourceMessage(
+    message = email.SourceMessage(
         message_id="m1",
-        body="Please hold the funds and confirm.",
+        body=body,
         sender=sender,
         received_at=datetime(2026, 10, 18, tzinfo=UTC),
         documents=[
-            models.SourceDocument(doc_id=d.doc_id, file_name=d.file_name, mime_type=d.mime_type)
+            email.SourceDocument(doc_id=d.doc_id, file_name=d.file_name, mime_type=d.mime_type)
             for d in documents.values()
         ],
     )
-    bundle = models.ConversationBundle(
-        conversation_id="c1", channel="email", subject="Synthetic", messages=[message]
-    )
+    bundle = email.ConversationBundle(conversation_id="c1", subject="Synthetic", messages=[message])
     return outlook.FetchedConversation(bundle=bundle, documents=documents)
 
 
@@ -120,18 +147,19 @@ def settings() -> config.Settings:
     return replace(
         config.Settings(),
         save_drafts_to_outlook=False,
-        ocr_chain=("native_pdf",),
         ocr_max_pages=40,
-        extract_max_input_tokens=100_000,
+        extract_chunk_tokens=8_000,
+        extract_concurrency=3,
     )
 
 
 @pytest.fixture
-def use_provider(monkeypatch):
+def use_model(monkeypatch):
     """Let a test plug in the fake model."""
-    def use(provider: FakeProvider) -> FakeProvider:
+
+    def use(model: FakeModel) -> FakeModel:
         """Swap the real model for the fake one."""
-        monkeypatch.setattr(api, "_provider", lambda _settings: provider)
-        return provider
+        monkeypatch.setattr(llm, "chat_model", lambda _name, _settings: model)
+        return model
 
     return use

@@ -6,10 +6,8 @@ Source: [tests/test_security.py](../../../tests/test_security.py)
 
 ```mermaid
 flowchart LR
-    T["test functions"] --> G["gate()"]
-    G --> SP["SecureProvider"]
-    T --> PC["api.process_conversation()"]
-    FP["FakeProvider"] --> PC
-    SP --> A["assert: removed, masked, restored, flagged"]
-    PC --> A
+    T["tests"] --> G["Gate"]
+    T --> R["run_thread() with FakeModel"]
+    G --> A["assert: secrets removed, data masked"]
+    R --> B["assert: nothing unmasked sent, no draft on injection"]
 ```

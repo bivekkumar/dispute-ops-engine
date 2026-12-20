@@ -9,10 +9,10 @@ attachments into structured records; a **draft-reply agent** writes an answer fo
 ```mermaid
 flowchart LR
     O[Outlook mailbox<br/>Microsoft Graph] --> S{Supervisor agent}
-    S -->|extract| E[Extraction agent<br/>PDF text / OCR / tools]
+    S -->|extract| E[Extraction agent<br/>PDF text / vision / tools]
     S -->|reply| R[Draft-reply agent]
     S -->|neither| X[Skip]
-    E --> T[Tenant rules<br/>deterministic]
+    E --> T[Client rules<br/>plain code]
     T --> J[JSON / Postgres + S3]
     T -. kept records .-> R
     R --> D[Draft for human review<br/>never sent]
@@ -29,21 +29,25 @@ flowchart LR
 **Diagrams:** [how data flows through the whole system](docs/WORKFLOW.md) ·
 [one diagram for every Python file](docs/diagrams/README.md)
 
-**Reading the code?** Start in this order: [api.py](dispute/api.py) →
-[supervisor.py](dispute/agents/supervisor.py) → [extraction.py](dispute/agents/extraction.py) →
-[tenant.py](dispute/tenant.py) → [reply.py](dispute/agents/reply.py).
+**Reading the code?** Start with [graph.py](app/graph.py), then one folder per agent:
+[supervisor](app/supervisor/nodes.py) → [extraction](app/extraction/graph.py) → [reply](app/reply/nodes.py).
 
 ## Agents
 
+Each agent is its own **LangGraph subgraph**, in its own folder. [graph.py](app/graph.py) joins them.
+
 | Agent | Decides | Does not | Default model |
 | --- | --- | --- | --- |
-| **Supervisor** ([supervisor.py](dispute/agents/supervisor.py)) | extract, reply, both or neither | extract values or write replies | `gpt-4o-mini` |
-| **Extraction** ([extraction.py](dispute/agents/extraction.py)) | which documents to read, which OCR strategy, when to re-read | normalise, filter or keep records | `gpt-4o` to extract, `gpt-4o-mini` to coordinate |
-| **Draft reply** ([reply.py](dispute/agents/reply.py)) | the wording of a draft | send mail, promise outcomes | `gpt-4o` |
+| **Supervisor** ([app/supervisor](app/supervisor)) | extract, reply, both or neither | extract values or write replies | `gpt-4o-mini` |
+| **Extraction** ([app/extraction](app/extraction)) | whether a document must be read again with vision | keep or reject records | `gpt-4o` to extract, `gpt-4o-mini` as agent |
+| **Draft reply** ([app/reply](app/reply)) | the wording of a draft | send mail, promise outcomes | `gpt-4o` |
+
+LangGraph features used: typed state with reducers, subgraphs, conditional edges, `Send` to extract
+the parts of a long thread in parallel, and `ToolNode` for the extraction agent's tool loop.
 
 ### Guardrails
 
-- **Security gate on every model call** ([security.py](dispute/security.py)): size and image-type limits,
+- **Security gate on every model call** ([security.py](app/shared/security.py)): size and image-type limits,
   hidden characters removed, secrets (OTP, CVV, PIN, passwords, card numbers, API keys) deleted, personal
   data (email, phone, Aadhaar, PAN) replaced with placeholders and restored afterwards, and prompt-injection
   phrases flagged. A flagged thread is extracted, marked `needs_human_review` and gets no draft.
@@ -56,10 +60,11 @@ flowchart LR
 - **A missed dispute costs most:** an unusable supervisor answer falls back to extraction only, and never drafts.
 - **No drafts to automated senders** (`no-reply`, `mailer-daemon`, `postmaster`), checked in code.
 - **Business rules are code, not model judgement.** Which records are valid is decided in
-  [tenant.py](dispute/tenant.py).
-- **The agent loop is budgeted** (iterations, tool calls, wall clock).
+  [rules.py](app/extraction/rules.py).
+- **The agent loop is limited:** three turns with tools, then it must finish.
+- **LangSmith tracing is switched off** while a thread runs, because traces would carry unmasked email text.
 
-Python 3.12+, FastAPI, SQLAlchemy (async) with Alembic, boto3 for S3-compatible storage, any
+Built with **LangGraph** and **LangChain**. Python 3.12+, FastAPI, SQLAlchemy (async) with Alembic, boto3 for S3-compatible storage, any
 OpenAI-compatible model endpoint.
 
 ---
@@ -69,19 +74,18 @@ OpenAI-compatible model endpoint.
 | Capability | What it does |
 | --- | --- |
 | **Outlook integration** | Microsoft Graph with the client-credentials flow (application permission `Mail.Read`; `Mail.ReadWrite` only to save drafts). Reads one mailbox folder, groups messages into conversations (threads) and downloads PDF attachments up to `MAX_ATTACHMENT_BYTES`. |
-| **PDF text and OCR** | A configurable chain (`OCR_CHAIN`, default `native_pdf,vision_llm`). Pages with a text layer are read directly. Scanned pages are rendered and transcribed by a vision model. |
-| **Mixed PDFs** | A PDF that mixes text and scanned pages has its text pages read directly and its scanned pages sent to vision. At most `OCR_MAX_PAGES` scanned pages per document; the pages left out are reported. |
-| **Unreadable pages** | A scanned page the vision model refuses, or answers badly, is tried twice. It is then logged and reported as *not transcribed*, never silently treated as blank. The conversation goes to the agent, which can re-read it. |
-| **OpenAI extraction** | One strict-JSON-schema call fills a standard 20-field dispute record per dispute. Large threads (over `EXTRACT_MAX_INPUT_TOKENS`, or an answer cut off at the output limit) are extracted in parts of about `EXTRACT_CHUNK_TOKENS`, `EXTRACT_CONCURRENCY` at a time, and the results merged. |
-| **Acme validation rules** | The tenant layer normalises amounts, dates and layer, checks ownership (Acme accounts, IFSC, `ZACME` virtual accounts), derives fields, de-duplicates, and keeps or drops each record with a reason. |
+| **PDF text and scans** | Pages with a text layer are read directly. Scanned pages are rendered and transcribed by a vision model, at most `OCR_MAX_PAGES` per document. |
+| **Unreadable pages** | Pages that cannot be read (over the limit, a bad answer, a password) are listed in `warnings` and mark the thread `needs_human_review`. They are never silently treated as blank. |
+| **Structured extraction** | Strict-JSON-schema calls fill one record per dispute. Long threads are split into parts of about `EXTRACT_CHUNK_TOKENS`, sent `EXTRACT_CONCURRENCY` at a time. |
+| **Acme validation rules** | Plain code normalises amounts, dates and layer, checks ownership (Acme accounts, IFSC, `ZACME` virtual accounts), derives fields, de-duplicates, and keeps or drops each record with a reason. |
 | **Duplicate attachments** | Attachments in one conversation with identical bytes (same SHA-256) are read and extracted once, whatever their file names. Storage still keeps every copy. |
 | **Supervisor routing** | Each conversation goes to the extraction agent, the draft-reply agent, both or neither. |
 | **Draft replies** | A reply draft for human review, optionally saved to Outlook Drafts. Never sent. |
-| **Agent escalation** | The deterministic path runs first. A model-driven loop runs only for hard cases (see §2.4). |
+| **Agent escalation** | The straight path runs first. The tool-using agent runs only when no UTR was found (see §2.4). |
 
 ### The dispute record
 
-Every tenant gets the same **20 fields**:
+Each record has **20 standard fields** and 3 extra ones for this client. The standard ones include:
 
 - UTR, FIR and complaint numbers;
 - complainant and police-station city and state;
@@ -97,14 +101,11 @@ Every field is nullable. Amounts, dates and layer come back as a pair:
 
 Keeping `raw` means a misparse can always be recomputed.
 
-Each tenant is a Python class in `tenant.py` with five hooks, run in this order:
+The client's rules are plain functions in [rules.py](app/extraction/rules.py):
 
 ```
-normalize → validate → derive → dedupe_key → to_output
+clean → why_drop → add_fixed_values → rename to the client's field names
 ```
-
-The order matters: Acme's account guard reads `bank_account_number` before `derive` moves a
-virtual account out of that field.
 
 ---
 
@@ -114,12 +115,12 @@ virtual account out of that field.
 
 1. **Fetch.** Graph returns the conversation and its PDF attachments.
 2. **Route.** The supervisor reads the subject, message bodies and attachment names, and picks the agents.
-3. **Extract** (if picked). Identical attachments are collapsed, read through the OCR chain, and the
-   20-field record is filled. Hard cases escalate to the agent loop (§2.4).
-4. **Tenant rules.** Acme keeps or drops each record, with a reason.
-5. **Draft a reply** (if picked), with the kept records as context. It is skipped when extraction failed,
-   so the whole conversation is retried together.
+3. **Extract** (if picked). Identical attachments are collapsed and read, then the record form is filled.
+4. **Client rules.** Each record is kept or dropped, with a reason.
+5. **Draft a reply** (if picked), with the kept records as context.
 6. **Output.** `POST /run` returns JSON. The scheduled sync writes to Postgres and object storage.
+
+A thread that fails part-way returns `failed` and is retried as a whole by the sync.
 
 ### 2.2 PostgreSQL: the `dispute` schema
 
@@ -174,26 +175,12 @@ account number cannot end up in a key:
   `RETENTION_RESULT_DAYS` (180). The rows stay, marked `deleted_at`.
 - **Encryption:** set server-side encryption with `S3_SSE` (`AES256` or `aws:kms`) in production.
 
-### 2.4 When the agent loop runs
+### 2.4 When the tool-using agent runs
 
-Every conversation takes the deterministic path first. The agent loop runs only when that
-wasn't enough:
-
-| Escalates when | Why |
-| --- | --- |
-| OCR fell back or failed | The text may be unusable in a way a fixed threshold can't detect |
-| Some scanned pages were not transcribed | The agent can re-read just those pages |
-| A document is over the page cap | Worth choosing which pages matter |
-| More than 6 distinct documents | Reading all of them blind is wasteful |
-| Extraction returned nothing | Worth one more attempt after re-reading |
-
-The loop can re-read a document with another OCR strategy or another page window, and
-re-extract.
-
-- **Budget:** 8 iterations, 16 tool calls, 180 seconds. A $0.50 cap is also set, but it only
-  applies when the endpoint reports cost, and OpenAI's does not.
-- **Fallback:** the deterministic records are kept, so the loop can improve on them but never
-  do worse.
+Only when the first extraction found **no UTR** and the thread has attachments. The agent may call
+`read_with_vision` on a document whose text looks wrong; the records are then extracted again. It gets
+three turns with the tool, then must finish. Otherwise the records from the first pass go straight to
+the rules.
 
 ---
 
@@ -238,7 +225,7 @@ The sync processes each email **once**, with retries, and stores the results.
 **CLI, one run then exit:**
 
 ```bash
-python -m dispute.sync --once
+python -m app.sync.service --once
 ```
 
 It prints a JSON run report with the run status and the counts discovered, claimed, done and
@@ -337,7 +324,7 @@ Production rules are in [migrations/README.md](migrations/README.md).
 ### 4.5 Run the API
 
 ```bash
-uvicorn dispute.api:app --reload
+uvicorn app.main:app --reload
 ```
 
 Open **http://127.0.0.1:8000/docs**. Check the setup in this order:
@@ -351,7 +338,7 @@ Only then use `POST /run` or the sync.
 ### 4.6 Run the sync
 
 ```bash
-python -m dispute.sync --once
+python -m app.sync.service --once
 ```
 
 If the machine sleeps mid-run, the Graph token
@@ -372,7 +359,7 @@ For an unattended timer, set `SCHEDULER_ENABLED=true` and start the API as in §
 
 | Endpoint | Reads | What it returns |
 | --- | --- | --- |
-| `GET /health` | environment only | `ok`, the missing settings, the mailbox, tenant and OCR chain. Start here. |
+| `GET /health` | environment only | `ok`, the missing settings, the mailbox and client. Start here. |
 | `GET /outlook/ping` | Graph (no mail content) | Proves the Azure credentials and mailbox work. `400` with the Graph error otherwise. |
 | `GET /sync/status` | Postgres only (read-only) | Scheduler settings, plus one entry per mail source (see below). Works whether or not the scheduler is on. `503` if `DATABASE_URL` is unset or the database is down. |
 | `POST /run` | mailbox + OpenAI | Processes the newest conversations and returns the records (see below). |
@@ -391,9 +378,9 @@ For an unattended timer, set `SCHEDULER_ENABLED=true` and start the API as in §
 
 `POST /run` returns:
 
-- `mailbox`, `conversations_seen`, `records_total` and `cost_usd`;
+- `mailbox`, `conversations_seen` and `records_total`;
 - per conversation: `routing`, `draft_reply`, `draft_status`, `status` (`completed`, `empty` or `failed`), kept `records`, `dropped`
-  records with reasons, `orchestrator_status` and `model_id`.
+  records with reasons, `warnings`, `security` and `error`.
 
 ---
 
@@ -410,12 +397,11 @@ All settings come from the environment, or from `.env` (an exported variable win
 | `OUTLOOK_MAILBOX`, `OUTLOOK_FOLDER` | Mailbox address and folder (default `Inbox`) |
 | `LLM_BASE_URL`, `LLM_API_KEY` | OpenAI or a compatible endpoint |
 | `EXTRACT_MODEL`, `VISION_MODEL` | Extraction and vision OCR (default `gpt-4o`) |
-| `REPAIR_MODEL`, `ORCHESTRATOR_MODEL` | JSON repair and the agent loop (default `gpt-4o-mini`) |
+| `AGENT_MODEL` | The extraction agent's tool loop (default `gpt-4o-mini`) |
 | `SUPERVISOR_MODEL`, `REPLY_MODEL` | Supervisor (default `gpt-4o-mini`) and draft-reply agent (`gpt-4o`) |
 | `SAVE_DRAFTS_TO_OUTLOOK` | Also save drafts to Outlook (default `false`; needs `Mail.ReadWrite`) |
-| `OCR_CHAIN` | Strategies in order: `native_pdf`, `tesseract` (needs the `tesseract` binary installed), `vision_llm`. Remove `vision_llm` to guarantee no page goes to a vision model. |
-| `OCR_MAX_PAGES` | Scanned pages rendered per document read (default 40; `0` = no cap). Text-layer pages are never capped. |
-| `EXTRACT_MAX_INPUT_TOKENS`, `EXTRACT_CHUNK_TOKENS`, `EXTRACT_CONCURRENCY` | When and how to extract in parts (defaults 100000, 8000, 3) |
+| `OCR_MAX_PAGES` | Scanned pages sent to vision per document (default 40; `0` = no cap). Text-layer pages are never capped. |
+| `EXTRACT_CHUNK_TOKENS`, `EXTRACT_CONCURRENCY` | Size of each part of a long thread, and how many at once (defaults 8000, 3) |
 | `PAGE_LIMIT`, `LOOKBACK_DAYS` | `POST /run` defaults: newest 25 messages (grouped into conversations), last 7 days |
 | `MAX_ATTACHMENT_BYTES` | Largest attachment downloaded (default 5 MB) |
 
@@ -456,24 +442,18 @@ All settings come from the environment, or from `.env` (an exported variable win
 ## 7. Project layout
 
 ```
-dispute/
-  agents/
-    supervisor.py   routes each conversation
-    extraction.py   deterministic path plus the budgeted tool-using loop
-    reply.py        drafts replies
-  api.py            HTTP routes and the pipeline that connects the agents
-  tools.py          the extraction agent's tools: read a document, extract records
-  extract.py        extraction prompts, in one call or in parts
-  ocr.py            text layer, Tesseract and vision OCR
-  llm.py            model gateway
-  models.py         the 20-field dispute record
-  tenant.py         TenantWrapper and Acme's rules: the only client-specific code
-  toolkit.py        parsing and matching helpers
-  outlook.py        Microsoft Graph: auth, paging, attachments, drafts
-  sync.py           scheduled sync: lock, claim, process, retry, retention
-  tables.py, db.py, storage.py, config.py
+app/
+  graph.py          joins the three agents into one LangGraph workflow
+  state.py          what travels through the graph
+  main.py           HTTP routes
+  config.py         settings
+  supervisor/       graph, nodes, prompts
+  extraction/       graph, nodes, state, tools, pdf, schema, rules, prompts
+  reply/            graph, nodes, prompts
+  shared/           llm, security, email, outlook, cleaners
+  sync/             scheduled sync: service, tables, db, storage
 migrations/         Alembic revisions
-tests/              offline tests (scripted fake model, synthetic data)
+tests/              offline tests (fake model, synthetic data)
 ```
 
 ## 8. Tests
@@ -484,8 +464,8 @@ ruff check .
 pytest
 ```
 
-The tests need no API key, mailbox or network. They cover routing, draft saving, tenant rules and how
-the sync calls the pipeline. They do not measure model accuracy, and do not exercise the Postgres or S3 paths.
+The tests need no API key, mailbox or network. They cover routing, the tool loop, long threads, scanned pages, the
+security gate, client rules, draft saving and how the sync calls the graph. They do not measure model accuracy, and do not exercise the Postgres or S3 paths.
 
 ## 9. Current limits
 
@@ -494,7 +474,8 @@ the sync calls the pipeline. They do not measure model accuracy, and do not exer
   The new draft text is still in the result.
 - The reply agent does not look at Sent Items, so it can draft for a thread someone already answered.
 - Records are stored, not delivered to any downstream system.
-- Cost is not tracked: `cost_usd` is 0 when the endpoint reports none.
+- Cost is not tracked.
+- A model answer cut off at the output limit fails the thread; lower `EXTRACT_CHUNK_TOKENS` if that happens.
 - Attachment de-duplication needs identical bytes.
 - Account matching is exact: spaces or hyphens in an account number cause a false `account_guard` drop.
 - The Graph token is renewed only between sync runs.

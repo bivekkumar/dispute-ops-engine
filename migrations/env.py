@@ -18,9 +18,9 @@ from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
-from dispute.tables import SCHEMA, metadata
+from app.sync.tables import SCHEMA, metadata
 
-# Same rule as dispute/config.py: a real exported variable wins over .env.
+# Same rule as app/config.py: a real exported variable wins over .env.
 load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
 
 config = context.config

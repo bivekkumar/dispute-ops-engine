@@ -10,8 +10,8 @@ from datetime import UTC, datetime
 
 from conftest import conversation
 
-from dispute.config import SchedulerSettings
-from dispute.sync import Processed, RunReport, SyncService, _Email
+from app.config import SchedulerSettings
+from app.sync.service import Processed, RunReport, SyncService, _Email
 
 
 class FakeEngine:

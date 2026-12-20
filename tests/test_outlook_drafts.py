@@ -8,8 +8,8 @@ import json
 import httpx
 import pytest
 
-from dispute.config import OutlookSettings
-from dispute.outlook import GRAPH_BASE_URL, OutlookClient, OutlookError
+from app.config import OutlookSettings
+from app.shared.outlook import GRAPH_BASE_URL, OutlookClient, OutlookError
 
 
 def save(handler):
