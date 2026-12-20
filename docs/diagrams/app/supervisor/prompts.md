@@ -6,5 +6,5 @@ Source: [app/supervisor/prompts.py](../../../../app/supervisor/prompts.py)
 
 ```mermaid
 flowchart LR
-    P["SUPERVISOR_PROMPT"] --> N["nodes.decide()"] --> M["AI model"]
+    P["SUPERVISOR_PROMPT"] --> A["agent.build_supervisor()"] --> M["AI model"]
 ```

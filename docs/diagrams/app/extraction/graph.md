@@ -16,5 +16,5 @@ flowchart TD
     A -->|got better text| X
     A -->|nothing new| RU
     RU --> E(["END"])
-    B["build_extraction()"] -.-> S
+    B["build_extraction()<br/>run by supervisor/tools.py"] -.-> S
 ```

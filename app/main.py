@@ -23,7 +23,7 @@ from app.config import (
     scheduler_enabled,
 )
 from app.extraction.rules import CLIENT_SLUG
-from app.graph import ConversationResult, run_thread
+from app.pipeline import ConversationResult, run_thread
 from app.shared.outlook import OutlookClient, OutlookError
 from app.sync.db import make_engine
 from app.sync.service import run_scheduler, sync_status, utcnow

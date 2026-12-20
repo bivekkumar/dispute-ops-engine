@@ -17,7 +17,7 @@ flowchart TD
     CL --> RN["_renew() lock"]
     RN --> PG["_process_group()"]
     PG --> FC["mail.fetch_conversation()"]
-    FC --> PROC["processor: graph.process_for_sync()"]
+    FC --> PROC["processor: pipeline.process_for_sync()"]
     PROC --> FIN["_finalize()"]
     FIN --> FILES["storage.save_conversation_files()"]
     FIN --> UP["upsert_dispute_records()"]

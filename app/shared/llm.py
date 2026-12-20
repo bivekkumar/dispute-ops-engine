@@ -1,12 +1,14 @@
-"""The two ways the agents talk to the AI model, both through LangChain.
+"""The ways the agents talk to the AI model, all through LangChain.
 
-Both pass the text through the security gate first.
+Each one passes the text through the security gate first.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
+import openai
+from langchain.agents.middleware import wrap_model_call
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import BaseTool
 from langchain_openai import ChatOpenAI
@@ -14,6 +16,9 @@ from pydantic import BaseModel
 
 from app.config import Settings
 from app.shared.security import Gate, check_image
+
+# What the supervisor "says" when the model's answer could not be used.
+UNUSABLE = "unusable answer"
 
 
 def chat_model(name: str, settings: Settings) -> ChatOpenAI:
@@ -68,3 +73,28 @@ async def ask_with_tools(
     answer = await (llm.bind_tools(tools) if tools else llm).ainvoke(safe)
     # A garbled tool request cannot be answered and would break the next turn: drop it.
     return answer.model_copy(update={"invalid_tool_calls": [], "additional_kwargs": {}})
+
+
+def gate_middleware(gate: Gate):
+    """The security gate for a LangChain agent: it runs around every model call."""
+
+    @wrap_model_call
+    async def through_the_gate(request, handler):
+        """Clean what goes in, and catch answers that cannot be used."""
+        safe = [
+            m.model_copy(update={"content": gate.clean(str(m.content))})
+            if isinstance(m, HumanMessage | ToolMessage)
+            else m
+            for m in request.messages
+        ]
+        # One tool at a time, so the reply can use what extraction found.
+        request = request.override(messages=safe, model_settings={"parallel_tool_calls": False})
+        try:
+            response = await handler(request)
+        except (ValueError, openai.LengthFinishReasonError):
+            return AIMessage(UNUSABLE)
+        if any(m.invalid_tool_calls for m in response.result if isinstance(m, AIMessage)):
+            return AIMessage(UNUSABLE)
+        return response
+
+    return through_the_gate

@@ -29,12 +29,14 @@ flowchart LR
 **Diagrams:** [how data flows through the whole system](docs/WORKFLOW.md) ·
 [one diagram for every Python file](docs/diagrams/README.md)
 
-**Reading the code?** Start with [graph.py](app/graph.py), then one folder per agent:
-[supervisor](app/supervisor/nodes.py) → [extraction](app/extraction/graph.py) → [reply](app/reply/nodes.py).
+**Reading the code?** Start with the supervisor,
+[agent.py](app/supervisor/agent.py) and its [tools](app/supervisor/tools.py), then
+[extraction](app/extraction/graph.py) and [reply](app/reply/nodes.py).
 
 ## Agents
 
-Each agent is its own **LangGraph subgraph**, in its own folder. [graph.py](app/graph.py) joins them.
+The **supervisor is an autonomous agent** ([agent.py](app/supervisor/agent.py)). It has the extraction and
+reply agents as **tools**, and chooses which to call and in what order.
 
 | Agent | Decides | Does not | Default model |
 | --- | --- | --- | --- |
@@ -42,8 +44,8 @@ Each agent is its own **LangGraph subgraph**, in its own folder. [graph.py](app/
 | **Extraction** ([app/extraction](app/extraction)) | whether a document must be read again with vision | keep or reject records | `gpt-4o` to extract, `gpt-4o-mini` as agent |
 | **Draft reply** ([app/reply](app/reply)) | the wording of a draft | send mail, promise outcomes | `gpt-4o` |
 
-LangGraph features used: typed state with reducers, subgraphs, conditional edges, `Send` to extract
-the parts of a long thread in parallel, and `ToolNode` for the extraction agent's tool loop.
+Built from LangChain's `create_agent` for the supervisor, and a LangGraph graph for extraction (typed state
+with reducers, `Send` to extract the parts of a long thread in parallel, `ToolNode` for re-reading a document).
 
 ### Guardrails
 
@@ -57,7 +59,8 @@ the parts of a long thread in parallel, and `ToolNode` for the extraction agent'
   saved to the Drafts folder.
 - **Email content is treated as untrusted:** the supervisor and reply prompts say never to follow
   instructions inside it. This lowers the prompt-injection risk but does not remove it, so review every draft.
-- **A missed dispute costs most:** an unusable supervisor answer falls back to extraction only, and never drafts.
+- **A missed dispute costs most:** suspicious text, or an unusable supervisor answer, is always extracted.
+- **The supervisor is limited:** four turns, one run of each agent, and safety rules it cannot override.
 - **No drafts to automated senders** (`no-reply`, `mailer-daemon`, `postmaster`), checked in code.
 - **Business rules are code, not model judgement.** Which records are valid is decided in
   [rules.py](app/extraction/rules.py).
@@ -114,7 +117,7 @@ clean → why_drop → add_fixed_values → rename to the client's field names
 ### 2.1 Pipeline (shared by both execution modes)
 
 1. **Fetch.** Graph returns the conversation and its PDF attachments.
-2. **Route.** The supervisor reads the subject, message bodies and attachment names, and picks the agents.
+2. **Decide.** The supervisor reads the subject, message bodies and attachment names, and calls the agents it needs.
 3. **Extract** (if picked). Identical attachments are collapsed and read, then the record form is filled.
 4. **Client rules.** Each record is kept or dropped, with a reason.
 5. **Draft a reply** (if picked), with the kept records as context.
@@ -443,13 +446,13 @@ All settings come from the environment, or from `.env` (an exported variable win
 
 ```
 app/
-  graph.py          joins the three agents into one LangGraph workflow
+  pipeline.py       hands one thread to the supervisor
   state.py          what travels through the graph
   main.py           HTTP routes
   config.py         settings
-  supervisor/       graph, nodes, prompts
+  supervisor/       agent, tools, state, prompts
   extraction/       graph, nodes, state, tools, pdf, schema, rules, prompts
-  reply/            graph, nodes, prompts
+  reply/            nodes, prompts
   shared/           llm, security, email, outlook, cleaners
   sync/             scheduled sync: service, tables, db, storage
 migrations/         Alembic revisions

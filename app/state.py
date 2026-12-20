@@ -17,11 +17,6 @@ class ThreadState(TypedDict, total=False):
     # Given at the start.
     email: FetchedConversation
     gate: Gate
-    # Written by the supervisor.
-    extract: bool
-    reply: bool
-    reason: str
-    source: str
     # Written by the extraction agent.
     kept: list[dict[str, Any]]
     dropped: list[dict[str, Any]]

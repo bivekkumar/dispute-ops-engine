@@ -8,7 +8,7 @@ from typing import Any
 
 import pymupdf
 import pytest
-from langchain_core.messages import AIMessage
+from langchain_core.messages import AIMessage, ToolMessage
 
 from app import config
 from app.extraction import rules, schema
@@ -44,10 +44,13 @@ class FakeModel:
         turns: list[AIMessage] | None = None,
         transcript: str = "scanned text",
         supervisor_error: Exception | None = None,
+        garbled: bool = False,
         reply_error: Exception | None = None,
     ) -> None:
         """Choose what the fake model will answer."""
-        self.decision = {"extract": extract, "reply": reply, "reason": "scripted"}
+        # The tools the pretend supervisor will call, in order.
+        self.plan = ["extract_disputes"] * extract + ["draft_reply"] * reply
+        self.garbled = garbled
         self.records = records or []
         self.later_records = later_records
         self.turns = list(turns or [])
@@ -73,11 +76,6 @@ class FakeModel:
 
     def answer(self, asked: str) -> dict[str, Any]:
         """The scripted answer for one kind of question."""
-        if asked == "Decision":
-            self.calls.append("supervisor")
-            if self.supervisor_error:
-                raise self.supervisor_error
-            return self.decision
         if asked == "Draft":
             self.calls.append("reply")
             if self.reply_error:
@@ -92,15 +90,40 @@ class FakeModel:
             records = self.later_records
         return {"disputes": records}
 
-    def bind_tools(self, _tools):
+    def bind_tools(self, tools, **_kwargs):
         """Like LangChain: the model that is allowed to use tools."""
+        if "draft_reply" in [t.name for t in tools]:
+            return FakeSupervisor(self)
         return self
 
     async def ainvoke(self, messages):
-        """One agent turn."""
+        """One turn of the extraction agent."""
         self.calls.append("agent_turn")
         self.sent.extend(messages)
         return self.turns.pop(0) if self.turns else AIMessage("done")
+
+
+class FakeSupervisor:
+    """A pretend supervisor model: it calls the planned tools one by one, then stops."""
+
+    def __init__(self, fake: FakeModel) -> None:
+        """Share the script and the records of the fake model."""
+        self.fake = fake
+
+    async def ainvoke(self, messages, *_args, **_kwargs):
+        """Choose the next tool, or finish."""
+        fake = self.fake
+        fake.calls.append("supervisor")
+        fake.sent.extend(messages)
+        if fake.supervisor_error:
+            raise fake.supervisor_error
+        if fake.garbled:
+            bad = {"name": "extract_disputes", "args": "{", "id": "x", "error": "bad"}
+            return AIMessage("", invalid_tool_calls=[bad])
+        done = sum(isinstance(m, ToolMessage) for m in messages)
+        if done >= len(fake.plan):
+            return AIMessage("scripted")
+        return AIMessage("", tool_calls=[{"name": fake.plan[done], "args": {}, "id": f"call{done}"}])
 
 
 def pdf(text: str) -> bytes:

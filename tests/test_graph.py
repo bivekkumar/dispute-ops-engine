@@ -1,14 +1,16 @@
-"""The whole workflow: routing, extraction, the agent's tool loop and drafts."""
+"""The whole system: the supervisor's choices, extraction, tool loops and drafts."""
 
 from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
 
+import pytest
 from conftest import OWN_ACCOUNT, FakeModel, conversation, record
 from langchain_core.messages import AIMessage
 
-from app.graph import process_for_sync, run_thread
+from app.pipeline import process_for_sync, run_thread
+from app.supervisor.agent import MAX_TURNS
 
 GOOD = record(utr="111111111111", bank_account_number=OWN_ACCOUNT, dispute_amount=("Rs. 500/-", 500.0))
 
@@ -33,7 +35,7 @@ def test_extract_only(settings, use_model):
     assert result.records[0]["utrRrn"] == "111111111111"
     assert result.records[0]["disputeAmount"] == 500.0
     assert result.draft_reply is None
-    assert model.calls == ["supervisor", "extract"]
+    assert model.calls == ["supervisor", "extract", "supervisor"]
 
 
 def test_extract_then_reply(settings, use_model):
@@ -42,28 +44,53 @@ def test_extract_then_reply(settings, use_model):
 
     result = run(conversation(), settings)
 
-    assert model.calls == ["supervisor", "extract", "reply"]
+    assert model.calls == ["supervisor", "extract", "supervisor", "reply", "supervisor"]
     assert result.draft_reply.startswith("Thank you")
 
 
-def test_neither_agent_and_automated_sender(settings, use_model):
-    """Nothing to do, and machines never get a reply."""
+def test_supervisor_may_use_neither_tool(settings, use_model):
+    """Nothing to do is a valid choice."""
+    model = use_model(FakeModel(extract=False))
+
+    result = run(conversation(), settings)
+
+    assert model.calls == ["supervisor"]
+    assert result.status == "empty"
+    assert result.routing["reason"] == "scripted"
+
+
+def test_automated_sender_is_never_answered(settings, use_model):
+    """The tool refuses, whatever the model wants."""
     model = use_model(FakeModel(extract=False, reply=True))
 
     result = run(conversation("no-reply@example.test"), settings)
 
-    assert model.calls == ["supervisor"]
-    assert result.status == "empty"
+    assert "reply" not in model.calls
+    assert result.draft_reply is None
 
 
-def test_unusable_supervisor_answer_still_extracts(settings, use_model):
-    """If routing fails, extract and do not draft."""
-    model = use_model(FakeModel(records=[GOOD], supervisor_error=ValueError("bad")))
+@pytest.mark.parametrize("problem", [{"supervisor_error": ValueError("bad")}, {"garbled": True}])
+def test_unusable_supervisor_answer_still_extracts(settings, use_model, problem):
+    """If the supervisor fails, extract and do not draft."""
+    model = use_model(FakeModel(records=[GOOD], **problem))
 
     result = run(conversation(), settings)
 
     assert result.routing["source"] == "fallback"
+    assert len(result.records) == 1
     assert model.calls == ["supervisor", "extract"]
+
+
+def test_supervisor_cannot_loop_for_ever(settings, use_model):
+    """It is stopped after a few turns, and each agent runs once."""
+    model = use_model(FakeModel(records=[GOOD]))
+    model.plan = ["extract_disputes"] * 10
+
+    result = run(conversation(), settings)
+
+    assert model.calls.count("supervisor") == MAX_TURNS
+    assert model.calls.count("extract") == 1
+    assert len(result.records) == 1
 
 
 def test_failed_draft_keeps_the_records(settings, use_model):
@@ -85,7 +112,7 @@ def test_agent_rereads_a_document_and_extracts_again(settings, use_model):
 
     result = run(conversation(), settings)
 
-    assert model.calls == ["supervisor", "extract", "agent_turn", "vision", "agent_turn", "extract"]
+    assert model.calls == ["supervisor", "extract", "agent_turn", "vision", "agent_turn", "extract", "supervisor"]
     assert len(result.records) == 1
     assert result.dropped == []
 
@@ -96,7 +123,7 @@ def test_agent_that_rereads_nothing_does_not_extract_again(settings, use_model):
 
     result = run(conversation(), settings)
 
-    assert model.calls == ["supervisor", "extract", "agent_turn"]
+    assert model.calls == ["supervisor", "extract", "agent_turn", "supervisor"]
     assert [d["reason"] for d in result.dropped] == ["missing_utr"]
 
 
@@ -126,7 +153,7 @@ def test_scanned_page_is_read_by_vision(settings, use_model):
 
     run(conversation(attachment=""), settings)
 
-    assert model.calls == ["supervisor", "vision", "extract"]
+    assert model.calls == ["supervisor", "vision", "extract", "supervisor"]
 
 
 def test_unread_pages_ask_for_a_person(settings, use_model):
@@ -180,3 +207,14 @@ def test_sync_form_has_database_rows(settings, use_model):
     assert processed.status == "completed"
     assert processed.kept[0].columns["utr"] == "111111111111"
     assert set(processed.kept[0].extras) == {"district_name", "address", "bank_complaint_number"}
+
+
+def test_a_crash_inside_extraction_fails_the_thread(settings, use_model):
+    """The error must not be handed to the supervisor and forgotten."""
+    model = use_model(FakeModel())
+    model.answer = lambda _asked: (_ for _ in ()).throw(RuntimeError("down"))
+
+    result = run(conversation(), settings)
+
+    assert result.status == "failed"
+    assert result.error == "RuntimeError"

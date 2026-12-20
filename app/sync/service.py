@@ -1145,7 +1145,7 @@ async def sync_status(
 async def run_scheduler(settings: SyncSettings, stop: asyncio.Event) -> None:
     """The background job started by the API."""
     from app.extraction.rules import CLIENT_SLUG
-    from app.graph import process_for_sync
+    from app.pipeline import process_for_sync
 
     async def processor(fetched: FetchedConversation, mail: Any) -> Processed:
         """Send each thread through the agents."""
@@ -1166,7 +1166,7 @@ def main() -> None:
     async def _main() -> None:
         """The async part of main()."""
         from app.extraction.rules import CLIENT_SLUG
-        from app.graph import process_for_sync
+        from app.pipeline import process_for_sync
 
         async def processor(fetched: FetchedConversation, mail: Any) -> Processed:
             """Send each thread through the agents."""

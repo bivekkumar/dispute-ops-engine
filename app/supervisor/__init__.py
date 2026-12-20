@@ -1,1 +1,1 @@
-"""Agent 1: the supervisor, which decides who works on a thread."""
+"""The supervisor agent, which is in charge: it calls the other agents as tools."""

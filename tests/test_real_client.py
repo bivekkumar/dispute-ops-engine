@@ -9,7 +9,7 @@ import httpx
 from conftest import OWN_ACCOUNT, conversation, record
 from langchain_openai import ChatOpenAI
 
-from app.graph import run_thread
+from app.pipeline import run_thread
 from app.shared import llm
 
 
@@ -23,17 +23,25 @@ def test_real_langchain_requests(settings, monkeypatch):
         body = json.loads(request.content)
         requests.append(body)
         shape = body.get("response_format", {}).get("json_schema", {}).get("name")
+        names = [t["function"]["name"] for t in body.get("tools", [])]
+        done = sum(m["role"] == "tool" for m in body["messages"])
         message = {"role": "assistant", "content": None}
-        if shape == "Decision":
-            message["content"] = json.dumps({"extract": True, "reply": True, "reason": "x"})
+        if "draft_reply" in names:
+            # The supervisor: extract, then reply, then stop.
+            if done < 2:
+                name = ["extract_disputes", "draft_reply"][done]
+                call = {"name": name, "arguments": "{}"}
+                message["tool_calls"] = [{"id": f"s{done}", "type": "function", "function": call}]
+            else:
+                message["content"] = "done"
         elif shape == "Disputes":
-            first = not any(r.get("tools") for r in requests)
+            first = sum("read_with_vision" in str(r.get("tools")) for r in requests) == 0
             message["content"] = json.dumps({"disputes": [record()] if first else [good]})
         elif shape == "Transcript":
             message["content"] = json.dumps({"text": "UTR 111111111111"})
         elif shape == "Draft":
             message["content"] = json.dumps({"body": "Noted."})
-        elif not any(m["role"] == "tool" for m in body["messages"]):
+        elif not done:
             call = {"name": "read_with_vision", "arguments": '{"document_number": 0}'}
             message["tool_calls"] = [{"id": "t1", "type": "function", "function": call}]
         else:
@@ -56,6 +64,11 @@ def test_real_langchain_requests(settings, monkeypatch):
     assert result.records[0]["utrRrn"] == "111111111111"
     assert result.draft_reply == "Noted."
     assert all(r["response_format"]["json_schema"]["strict"] for r in requests if "response_format" in r)
-    tool = next(r["tools"][0]["function"] for r in requests if "tools" in r)
+    tools = {t["function"]["name"]: t["function"] for r in requests for t in r.get("tools", [])}
+    # LangGraph fills in the state; the supervisor gives no arguments at all.
+    assert tools["extract_disputes"]["parameters"]["properties"] == {}
+    assert tools["draft_reply"]["parameters"]["properties"] == {}
+    assert all(r["parallel_tool_calls"] is False for r in requests if "draft_reply" in str(r.get("tools")))
+    tool = tools["read_with_vision"]
     # The model may only choose the document; LangGraph fills in everything else.
     assert list(tool["parameters"]["properties"]) == ["document_number"]

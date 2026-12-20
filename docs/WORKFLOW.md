@@ -9,15 +9,13 @@ flowchart TD
     MB[("Outlook mailbox")] --> OC["shared/outlook.py<br/>thread + PDF files"]
     T["POST /run (main.py)"] --> OC
     S["Scheduled sync (sync/service.py)"] --> OC
-    OC --> RT["graph.run_thread()"]
-    RT --> SU["Supervisor subgraph"]
-    SU -->|extract| EX["Extraction subgraph"]
-    SU -->|reply only| RE["Reply subgraph"]
-    SU -->|neither| OUT
-    EX -->|reply wanted| RE
-    EX --> OUT["ConversationResult"]
-    RE --> OUT
-    RE -.->|if switched on| DR[("Outlook Drafts<br/>never sent")]
+    OC --> RT["pipeline.run_thread()"]
+    RT --> SU["Supervisor agent"]
+    SU <-->|tool: extract_disputes| EX["Extraction agent"]
+    SU <-->|tool: draft_reply| RE["Reply agent"]
+    SU --> CK["Safety rules in code"]
+    CK --> OUT["ConversationResult"]
+    CK -.->|if switched on| DR[("Outlook Drafts<br/>never sent")]
     OUT --> J["JSON reply of POST /run"]
     OUT --> DB[("PostgreSQL + S3<br/>scheduled sync")]
 
@@ -29,74 +27,84 @@ flowchart TD
 
 ## 2. One thread, step by step
 
+The supervisor decides which tools to call, and in what order. This shows a dispute that also needs an answer.
+
 ```mermaid
 sequenceDiagram
     participant C as Caller
-    participant G as graph.py
     participant S as Supervisor
     participant E as Extraction
     participant R as Reply
     participant M as llm.py + Gate
-    C->>G: run_thread(email)
-    G->>S: email, gate
-    S->>M: thread text
-    M-->>S: extract?, reply?
-    opt extract
-        G->>E: email
-        E->>E: read PDFs (vision for scans)
-        E->>M: each part of the thread
-        M-->>E: dispute records
-        opt no UTR found
-            E->>M: agent turn with tool
-            M-->>E: read document n again
-        end
-        E->>E: client rules
+    C->>S: email
+    S->>M: thread text + the two tools
+    M-->>S: call extract_disputes
+    S->>E: email
+    E->>E: read PDFs (vision for scans)
+    E->>M: each part of the thread
+    M-->>E: dispute records
+    opt no UTR found
+        E->>M: agent turn with tool
+        M-->>E: read document n again
     end
-    opt reply, and nothing suspicious
-        G->>R: email, kept records
-        R->>M: thread and records
-        M-->>R: draft text
-    end
-    G-->>C: result
+    E->>E: client rules
+    E-->>S: records
+    S->>M: "1 record kept"
+    M-->>S: call draft_reply
+    S->>R: email, kept records
+    R->>M: thread and records
+    M-->>R: draft text
+    R-->>S: draft
+    S->>M: "Draft written"
+    M-->>S: done, with a reason
+    S->>S: safety rules, save draft
+    S-->>C: result
 ```
 
-## 3. The graph
+## 3. The agents
 
-This is what LangGraph runs. Dotted arrows are choices.
+The supervisor is a LangChain agent: it loops between the model and its tools until the model is done.
 
 ```mermaid
 flowchart TD
-    START([start]) --> decide
-    subgraph supervisor
-        decide
-    end
+    START([start]) --> model["supervisor model"]
+    model -.->|wants a tool| tools
+    tools --> model
+    model -.->|done| END([end])
+    tools -.->|extract_disputes| read_documents
+    tools -.->|draft_reply| write_draft
     subgraph extraction
         read_documents -.->|one per part| extract
         extract --> check
         check -.-> agent
         check -.-> apply_rules
-        agent -.-> tools
-        tools --> agent
+        agent -.-> reread["tools: read_with_vision"]
+        reread --> agent
         agent -.-> extract
         agent -.-> apply_rules
     end
     subgraph reply
-        write_draft --> save_draft
+        write_draft
     end
-    decide -.-> read_documents
-    decide -.-> write_draft
-    decide -.-> END([end])
-    apply_rules -.-> write_draft
-    apply_rules -.-> END
-    save_draft --> END
 ```
+
+Rules checked in code, whatever the supervisor decides:
+
+| Rule | Where |
+| --- | --- |
+| No draft for an automated sender | `draft_reply` |
+| No draft for suspicious text, even one already written | `draft_reply`, `supervise()` |
+| Suspicious text is always extracted | `supervise()` |
+| An unusable supervisor answer means: extract | `supervise()` |
+| At most 4 supervisor turns, and each agent runs once | `agent.py`, `tools.py` |
+| Drafts are saved only after every check, and never sent | `supervise()` |
 
 ## 4. What travels in the state
 
 | Written by | Fields |
 | --- | --- |
 | Caller | `email` (thread and PDF bytes), `gate` |
-| Supervisor | `extract`, `reply`, `reason`, `source` |
+| Supervisor | `messages`, `extracted`, `drafted`, `routing` |
 | Extraction | `kept`, `dropped`, `warnings` |
 | Reply | `draft_reply`, `draft_status`, `reply_error` |
 
@@ -126,7 +134,7 @@ flowchart TD
     A["timer or --once"] --> B["lock the mailbox source"]
     B --> C["find new message IDs"]
     C --> D["claim whole threads"]
-    D --> E["graph.process_for_sync()"]
+    D --> E["pipeline.process_for_sync()"]
     E -->|success| F["files to S3"]
     F --> G["result and records to PostgreSQL"]
     E -->|failed| H["retry later, then needs_review"]
