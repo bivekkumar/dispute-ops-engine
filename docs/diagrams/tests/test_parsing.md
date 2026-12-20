@@ -1,8 +1,8 @@
-# `tests/test_ocr.py`
+# `tests/test_parsing.py`
 
 Checks the order: Tesseract first, then vision.
 
-Source: [tests/test_ocr.py](../../../tests/test_ocr.py)
+Source: [tests/test_parsing.py](../../../tests/test_parsing.py)
 
 ```mermaid
 flowchart LR

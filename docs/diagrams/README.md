@@ -45,8 +45,8 @@ Start with the [end-to-end workflow](../WORKFLOW.md).
 | [migrations/versions/0002_dispute_records.py](migrations/versions/0002_dispute_records.md) | The second database version. |
 | [migrations/versions/0003_drop_unused_result_columns.py](migrations/versions/0003_drop_unused_result_columns.md) | The third database version. |
 | [tests/conftest.py](tests/conftest.md) | Shared fakes for the tests. |
-| [tests/test_ocr.py](tests/test_ocr.md) | Checks the order: Tesseract first, then vision. |
 | [tests/test_outlook_drafts.py](tests/test_outlook_drafts.md) | Checks draft saving against a fake server. |
+| [tests/test_parsing.py](tests/test_parsing.md) | Checks the order: Tesseract first, then vision. |
 | [tests/test_pipeline.py](tests/test_pipeline.md) | Checks the whole flow: the supervisor's choices, extraction, drafts. |
 | [tests/test_real_client.py](tests/test_real_client.md) | One run with the real LangChain model against a fake server. |
 | [tests/test_rules.py](tests/test_rules.md) | Checks the client rules. |
