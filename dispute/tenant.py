@@ -1,15 +1,12 @@
-"""The tenant contract: what a client-specific wrapper may change about a
-standard dispute record on its way to that client's sinks.
+"""Client rules: what happens to a record after the AI extracts it.
 
-The platform extracts the same standard record for everybody. Everything after
-that — what counts as valid, what gets dropped, what extra values get computed,
-what the fields are called on the way out — is this class. A tenant is Python,
-not configuration, because these decisions are genuinely programmatic.
+The AI extracts the same fields for every client. Each client then decides,
+in ordinary code, what to clean, what to reject and what to call each field.
+A client is called a "tenant". This file has the base class and one example
+client, Acme Finserv (fictional, with dummy values).
 
-A wrapper is instantiated once per process and shared across concurrently
-processed conversations, so it must be stateless: hooks take a record and
-return a new one, and never mutate ``self``. The base is a frozen dataclass to
-make accidental state a runtime error rather than a race.
+Order of steps for each record:
+    normalize -> validate -> derive -> dedupe_key -> to_output
 """
 
 from __future__ import annotations
@@ -42,8 +39,7 @@ _DROP_REASON_RE = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
 
 @dataclass(frozen=True)
 class RecordContext:
-    """Everything about a record's provenance that a hook is allowed to branch
-    on. Passed rather than looked up so hooks stay pure and trivially testable."""
+    """Background information about a record: which client, channel and email thread."""
 
     tenant_slug: str
     channel: Channel
@@ -54,21 +50,17 @@ class RecordContext:
 
 @dataclass(frozen=True)
 class Keep:
-    """This record proceeds."""
+    """Answer from validate(): this record is good."""
 
 
 @dataclass(frozen=True)
 class Drop:
-    """This record is discarded, and why.
-
-    ``reason`` becomes the ``dispute_records_dropped_total{reason}`` Prometheus
-    label, so it is constrained to a short slug: an unbounded reason string
-    (one interpolating a UTR, say) would explode metric cardinality.
-    """
+    """Answer from validate(): throw this record away, and why."""
 
     reason: str
 
     def __post_init__(self) -> None:
+        """Make sure the reason is a short label such as "missing_utr"."""
         if not _DROP_REASON_RE.match(self.reason):
             raise ValueError(
                 f"drop reason {self.reason!r} must be a short lower_snake_case slug "
@@ -81,22 +73,7 @@ Verdict = Keep | Drop
 
 @dataclass(frozen=True)
 class TenantWrapper(ABC):
-    """Per-tenant behaviour over the standard record.
-
-    Every hook has a no-op default, so a tenant that only needs the standard
-    record delivered as-is is three lines. Hooks run in this order, per record:
-
-        normalize → validate → derive → dedupe_key → to_output
-
-    **That order is load-bearing, not arbitrary.** Validation runs before
-    derivation because derivations may consume the very field a check depends
-    on: Acme's account guard tests ``bank_account_number`` for a ``zacme``
-    prefix, while its own derivation *moves* that value into a separate virtual
-    account field and clears the original. Deriving first would hand the guard
-    an empty field and silently admit records it exists to reject. Dedupe runs
-    after validate (so a dropped record doesn't consume a key) and after derive
-    (so a key may be built from a derived value).
-    """
+    """Base class for client rules. Override only the steps a client needs."""
 
     #: Short name used in logs, storage keys and the database.
     slug: ClassVar[str]
@@ -110,67 +87,47 @@ class TenantWrapper(ABC):
     drop_reasons: ClassVar[frozenset[str]] = frozenset()
 
     def extra_fields(self) -> Sequence[FieldSpec]:
-        """Fields this tenant needs extracted that the standard record lacks.
-
-        Appended to the standard schema for a single extraction call, so the
-        model fills them from the same reading of the same document. Must be
-        stable — returning a different set per call would rebuild the schema
-        and invalidate its cache on every conversation.
-        """
+        """Extra fields this client wants the AI to extract."""
         return ()
 
     def normalize(self, record: Record, ctx: RecordContext) -> Record:
-        """Clean values into the shapes this tenant's sinks expect.
-
-        Runs first, so every later hook sees normalized values. Use
-        ``dispute.toolkit``; read a typed field's ``<name>_raw`` companion when
-        the model's own parse looks wrong.
-        """
+        """Step 1: clean up the values."""
         return record
 
     def validate(self, record: Record, ctx: RecordContext) -> Verdict:
-        """Keep this record, or drop it with a reason.
-
-        This is where required-ness lives: the core extracts everything as
-        nullable, and what a *missing* value means is a tenant judgement.
-        """
+        """Step 2: keep the record or drop it."""
         return Keep()
 
     def derive(self, record: Record, ctx: RecordContext) -> Record:
-        """Add computed, static and channel-dependent fields."""
+        """Step 3: add calculated or fixed values."""
         return record
 
     def dedupe_key(self, record: Record, ctx: RecordContext) -> Hashable | None:
-        """What makes two records in one conversation the same dispute.
-
-        ``None`` (the default) means never collapse — every extracted record is
-        its own dispute. Returning a value keeps the first record seen with it.
-        """
+        """Step 4: two records with the same key count as one dispute."""
         return None
 
     def to_output(self, record: Record, ctx: RecordContext) -> Mapping[str, Any] | None:
-        """The record's final shape, including this tenant's own field names.
-
-        Returning ``None`` drops it from the response — a record the tenant
-        extracted but does not want emitted.
-        """
+        """Step 5: the final shape, using the client's own field names."""
         return record
 
 
 @dataclass(frozen=True)
 class KeptRecord:
+    """A record that passed the rules."""
     record: Record  # after normalize and derive — what to_sink_payload receives
     core: Record  # exactly as extracted, before any hook ran
 
 
 @dataclass(frozen=True)
 class DroppedRecord:
+    """A record that was rejected, with the reason."""
     record: Record  # as normalize() left it
     reason: str
 
 
 @dataclass(frozen=True)
 class WrapperOutcome:
+    """The result of applying the rules to all records of one thread."""
     kept: list[KeptRecord] = field(default_factory=list)
     dropped: list[DroppedRecord] = field(default_factory=list)
     duplicates: int = 0
@@ -179,11 +136,13 @@ class WrapperOutcome:
 def apply_wrapper(
     wrapper: TenantWrapper, records: list[Record], ctx: RecordContext
 ) -> WrapperOutcome:
+    """Run every record through the client's steps, in order."""
     kept: list[KeptRecord] = []
     dropped: list[DroppedRecord] = []
     seen: set[Hashable] = set()
     duplicates = 0
 
+    # Handle one record at a time.
     for raw in records:
         normalized = wrapper.normalize(dict(raw), ctx)
         verdict = wrapper.validate(normalized, ctx)
@@ -204,6 +163,7 @@ def apply_wrapper(
 
 #: The accounts Acme actually owns. A dispute naming anything else belongs to
 #: another business and must not enter Acme's payout queue.
+# ----- Acme Finserv starts here. All values below are dummy examples. -----
 OUR_ACCOUNTS: tuple[str, ...] = ("000111222333", "000111222444")
 
 #: Virtual accounts Acme issues are prefixed rather than enumerated.
@@ -215,6 +175,7 @@ OUR_IFSC: tuple[str, ...] = ("DEMO0000001",)
 
 #: A UTR/RRN is one of exactly three lengths depending on the rail that issued
 #: it. Anything else is an extraction artefact, not a transaction reference.
+# A UTR is a bank transaction reference. It is 12, 16 or 22 characters long.
 UTR_PATTERNS: tuple[str, ...] = (
     r"[A-Za-z0-9]{12}",
     r"[A-Za-z0-9]{16}",
@@ -308,10 +269,11 @@ PORTAL_NAMES: dict[str, str] = {
 
 
 class UnmappedFieldError(KeyError):
-    """A record reached the sink carrying a field with no portal name."""
+    """A field has no client name, so it cannot be sent out safely."""
 
 
 def to_portal_names(record: Mapping[str, Any]) -> dict[str, Any]:
+    """Rename our field names to the client's field names."""
     try:
         return {PORTAL_NAMES[key]: value for key, value in record.items()}
     except KeyError as exc:
@@ -323,15 +285,18 @@ def to_portal_names(record: Mapping[str, Any]) -> dict[str, Any]:
 
 
 class AcmeWrapper(TenantWrapper):
+    """The rules for the example client, Acme Finserv."""
     slug = "acme"
     company_name = "Acme Finserv"
     reply_signature = "Regards,\nDispute Resolution Team\nAcme Finserv"
     drop_reasons = frozenset({"missing_utr", "invalid_utr", "account_guard"})
 
     def extra_fields(self) -> Sequence[FieldSpec]:
+        """Ask the AI for three extra fields."""
         return EXTRA_FIELDS
 
     def normalize(self, record: Record, ctx: RecordContext) -> Record:
+        """Tidy the UTR and IFSC, and re-read amounts, dates and layer from the original text."""
         out = dict(record)
         out["utr"] = upper(out.get("utr"))
         out["ifsc_code"] = upper(out.get("ifsc_code"))
@@ -354,6 +319,8 @@ class AcmeWrapper(TenantWrapper):
         return out
 
     def validate(self, record: Record, ctx: RecordContext) -> Verdict:
+        """Keep a record only if it has a valid UTR and belongs to one of our accounts."""
+        # Check 1 and 2: the transaction reference exists and has the right length.
         utr = record.get("utr")
         if not utr:
             return Drop("missing_utr")
@@ -366,6 +333,7 @@ class AcmeWrapper(TenantWrapper):
         # another business's account must never reach Acme's payout queue.
         # Note this reads `bank_account_number` *before* `derive` moves a
         # virtual account out of it; see TenantWrapper's hook-order note.
+        # Check 3: is the account ours? Otherwise it is another company's dispute.
         account = record.get("bank_account_number")
         if (
             in_list(account, OUR_ACCOUNTS)
@@ -376,6 +344,7 @@ class AcmeWrapper(TenantWrapper):
         return Drop("account_guard")
 
     def derive(self, record: Record, ctx: RecordContext) -> Record:
+        """Add the fixed values the client needs, and move virtual accounts to their own field."""
         out = dict(record)
 
         # An Acme-issued virtual account lives in its own portal column, not in
@@ -397,15 +366,14 @@ class AcmeWrapper(TenantWrapper):
         return out
 
     def dedupe_key(self, record: Record, ctx: RecordContext) -> Hashable | None:
-        """One UTR is one transaction, so two records sharing one inside a
-        conversation are the same dispute described twice."""
+        """One UTR is one transaction, so records sharing a UTR are duplicates."""
         return record.get("utr")
 
     def to_output(self, record: Record, ctx: RecordContext) -> Mapping[str, Any] | None:
+        """Convert to the client's field names."""
         return to_portal_names(record)
 
 
 def _prefer[T](parsed: T | None, fallback: T | None) -> T | None:
-    """Acme's own parse of the raw span wins; the model's parse is kept only
-    when the raw text didn't parse at all."""
+    """Use our own reading of a value, or the AI's if ours found nothing."""
     return parsed if parsed is not None else fallback

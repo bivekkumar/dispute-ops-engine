@@ -1,14 +1,7 @@
-"""Record extraction: one structured-output call that turns a conversation's
-text into a list of standard dispute records (plus the tenant's extra
-fields), with a single repair pass on a schema failure. A conversation too
-large for one call (input over the context window, or records over the
-output limit) is extracted in parts and merged (``extract_conversation``).
+"""Turns email and document text into dispute records using the AI.
 
-The result is already flat — ``to_storage_dict`` runs here — so nothing
-downstream of this module ever sees the nested ``Extracted[T]`` wire shape.
-
-What this module does not do: normalize, validate, filter, derive or dedupe.
-Those are the tenant wrapper's, run by ``dispute.tenants.pipeline``.
+Short threads are sent in one request. Very long ones are split into parts,
+processed separately and joined again, so nothing is lost.
 """
 
 from __future__ import annotations
@@ -32,20 +25,16 @@ log = logging.getLogger("dispute.extract")
 
 
 class ExtractionError(Exception):
-    """Both the extract model and the repair model (if configured) failed
-    to produce output matching the tenant's schema. Carries enough detail
-    to become a trace event and a ``dispute_llm_schema_failures_total``
-    increment — never swallowed silently."""
+    """The AI could not produce a usable answer."""
 
 
 class ExtractionTooLarge(ExtractionError):
-    """The input was over the model's context window, or the output hit its
-    token limit. Fixed by extracting from smaller parts,
-    never by a repair pass."""
+    """The text is too long for one request, so it must be split."""
 
 
 @dataclass(frozen=True)
 class ExtractionResult:
+    """Records found, plus which model was used."""
     records: list[dict[str, Any]]  # flat: standard fields, *_raw companions, tenant extras
     model_id: str
     model_provider: str | None
@@ -57,15 +46,14 @@ class ExtractionResult:
 
 @dataclass(frozen=True)
 class LabelledText:
-    """One document's text as the extractor should see it."""
+    """The text of one document, with its file name."""
 
     label: str
     text: str
 
 
 def assemble_context(bundle: ConversationBundle, documents: Sequence[LabelledText]) -> str:
-    """Every message body in order, then every document's text, each
-    labelled — the whole conversation as one block of text."""
+    """Join all email bodies and document texts into one block for the model."""
     lines = [f"conversationId = {bundle.conversation_id}", "", "Email Body:"]
     lines.extend(m.body for m in bundle.messages)
     lines.append("")
@@ -77,6 +65,7 @@ def assemble_context(bundle: ConversationBundle, documents: Sequence[LabelledTex
 
 
 def _flatten(schema: ExtractionSchema, data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Turn the model's answer into a simple list of records."""
     envelope = schema.envelope_model.model_validate(data)
     records: list[StandardDisputeRecord] = envelope.disputes  # type: ignore[attr-defined]
     return [record.to_storage_dict() for record in records]
@@ -91,7 +80,9 @@ async def extract_records(
     system_prompt: str,
     user_content: str,
 ) -> ExtractionResult:
+    """Make one extraction request. If the answer is badly formed, try one repair."""
     tenant = schema.tenant_slug
+    # First attempt with the main model.
     try:
         result = await provider.structured(
             model=extract_model,
@@ -155,6 +146,7 @@ MIN_PART_CHARS = 2_000
 
 @dataclass(frozen=True)
 class ChunkSettings:
+    """How to split long threads."""
     #: Estimated input tokens above which the conversation is split up front.
     max_input_tokens: int = 100_000
     #: Target size of one part, in estimated tokens. Small on purpose: a part
@@ -165,13 +157,13 @@ class ChunkSettings:
 
 
 def estimate_tokens(text: str) -> int:
+    """Roughly guess how many tokens (word pieces) a text has."""
     return -(-len(text) // CHARS_PER_TOKEN)
 
 
 @dataclass(frozen=True)
 class _Piece:
-    """A slice of one source: the message bodies (``source`` 0) or attachment
-    number ``source`` (1-based, as ``assemble_context`` numbers them)."""
+    """One slice of an email body or document."""
 
     source: int
     text: str
@@ -180,7 +172,7 @@ class _Piece:
 
 
 def _lines(text: str, max_chars: int) -> list[str]:
-    """The lines of ``text``; only a line longer than ``max_chars`` is cut."""
+    """Split text into lines, cutting only lines that are too long."""
     out: list[str] = []
     for line in text.split("\n"):
         if len(line) <= max_chars:
@@ -191,7 +183,7 @@ def _lines(text: str, max_chars: int) -> list[str]:
 
 
 def _split(piece: _Piece, max_chars: int) -> list[_Piece]:
-    """Cut ``piece`` at line breaks into slices of at most ``max_chars``."""
+    """Cut a piece into smaller pieces, at line breaks."""
     groups: list[list[str]] = [[]]
     size = 0
     for line in _lines(piece.text, max_chars):
@@ -210,8 +202,7 @@ def _split(piece: _Piece, max_chars: int) -> list[_Piece]:
 def _plan(
     bundle: ConversationBundle, documents: Sequence[LabelledText], max_chars: int
 ) -> list[list[_Piece]]:
-    """Slices of the bodies and every document, in order, packed into parts
-    of at most ``max_chars`` (small documents share a part)."""
+    """Group the pieces into parts that each fit in one request."""
     sources = [(0, "\n".join(m.body for m in bundle.messages))]
     sources += [(i, doc.text) for i, doc in enumerate(documents, start=1)]
     parts: list[list[_Piece]] = []
@@ -230,8 +221,7 @@ def _plan(
 
 
 def _halve(part: list[_Piece]) -> list[list[_Piece]] | None:
-    """Two (or a few) smaller parts covering ``part``, or ``None`` when it
-    is a single slice too small to cut further."""
+    """Cut a part in two, or return None if it is already too small."""
     if len(part) > 1:
         half, size, cut = sum(len(p.text) for p in part) / 2, 0, 1
         for cut, piece in enumerate(part[:-1], start=1):
@@ -258,8 +248,7 @@ _PART_NOTE = (
 def render_part(
     bundle: ConversationBundle, documents: Sequence[LabelledText], part: Sequence[_Piece]
 ) -> str:
-    """One part as the extractor sees it: the note, context for anything that
-    does not start in this part, then the slices to extract from."""
+    """Write the prompt text for one part, with some context from the start."""
     lines = [f"conversationId = {bundle.conversation_id}", "", _PART_NOTE]
     starts = {p.source for p in part if p.first}
     context: list[str] = []
@@ -299,13 +288,12 @@ async def extract_conversation(
     *,
     chunking: ChunkSettings | None = None,
 ) -> ExtractionResult:
-    """Extract from the whole conversation in one request when it fits (the
-    normal case, unchanged). When the input is estimated over the budget, or
-    the one request comes back too large (input or output), extract from
-    parts instead and merge their records in order. A part that is still too
-    large is halved again. Any part failing fails the whole extraction: a
-    result is never returned with a part silently missing."""
+    """Extract from a whole thread, splitting it only when needed.
+
+    If any part fails, the whole extraction fails, so no record goes missing quietly.
+    """
     chunking = chunking or ChunkSettings()
+    # Try everything in one go first.
     whole = assemble_context(bundle, documents)
     estimated = estimate_tokens(whole)
     why = "over the input budget"
@@ -315,6 +303,7 @@ async def extract_conversation(
         except ExtractionTooLarge as exc:
             why = type(exc.__cause__).__name__ if exc.__cause__ else "too large"
 
+    # Too big: split into parts.
     parts = _plan(bundle, documents, chunking.chunk_tokens * CHARS_PER_TOKEN)
     if not parts:
         raise ExtractionTooLarge("too large, and there is no text to split")
@@ -330,6 +319,7 @@ async def extract_conversation(
     semaphore = asyncio.Semaphore(max(1, chunking.concurrency))
 
     async def run(part: list[_Piece]) -> list[ExtractionResult]:
+        """Process one part, splitting it again if it is still too big."""
         async with semaphore:
             try:
                 return [await extract_one(render_part(bundle, documents, part))]
@@ -353,6 +343,7 @@ async def extract_conversation(
         while isinstance(error, BaseExceptionGroup):
             error = error.exceptions[0]
         raise error from None
+    # Join the records from all parts.
     results = [result for task in tasks for result in task.result()]
     costs = [r.cost_usd for r in results if r.cost_usd is not None]
     return ExtractionResult(
@@ -369,6 +360,7 @@ _MAX_BODY_CHARS_IN_OVERVIEW = 4000
 
 
 def render_extraction_prompt(schema: ExtractionSchema) -> str:
+    """The instructions that tell the model how to extract records."""
     return "\n".join(
         [
             "You extract structured dispute records from Indian cyber-fraud documents: "
@@ -430,6 +422,7 @@ Stop as soon as extraction has succeeded; do not re-extract without a reason."""
 
 @dataclass(frozen=True)
 class DocumentSummary:
+    """Short facts about a document, shown to the agent."""
     doc_id: str
     file_name: str | None
     mime_type: str
@@ -440,6 +433,7 @@ class DocumentSummary:
 def render_orchestrator_user_prompt(
     bundle: ConversationBundle, documents: Sequence[DocumentSummary]
 ) -> str:
+    """Describe the thread and its documents to the agent."""
     lines = [
         f"Conversation {bundle.conversation_id} (channel: {bundle.channel})",
         f"Subject: {bundle.subject or '(none)'}",

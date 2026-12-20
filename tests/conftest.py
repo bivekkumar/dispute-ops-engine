@@ -16,7 +16,7 @@ OWN_ACCOUNT = tenant.OUR_ACCOUNTS[0]
 
 
 def record(**values: Any) -> dict[str, Any]:
-    """One extracted record as the model would return it, all else null."""
+    """Make one fake extracted record. Fields not given are empty."""
     out: dict[str, Any] = {
         name: ({"raw": None, "value": None} if name in models.TYPED_FIELD_NAMES else None)
         for name in models.StandardDisputeRecord.model_fields
@@ -30,7 +30,7 @@ def record(**values: Any) -> dict[str, Any]:
 
 
 class FakeProvider:
-    """Answers each agent by the schema it asks for."""
+    """A pretend AI model that returns answers we choose."""
 
     def __init__(
         self,
@@ -41,6 +41,7 @@ class FakeProvider:
         supervisor_error: Exception | None = None,
         reply_error: Exception | None = None,
     ) -> None:
+        """Choose what the fake model will answer."""
         self.decision = {"extract": extract, "reply": reply, "reason": "scripted"}
         self.records = records or []
         self.supervisor_error = supervisor_error
@@ -48,6 +49,7 @@ class FakeProvider:
         self.calls: list[str] = []
 
     async def structured(self, *, model, system_prompt, user_content, schema, images=()):
+        """Answer according to which agent is asking."""
         if schema.__name__ == "_Decision":
             self.calls.append("supervisor")
             if self.supervisor_error:
@@ -65,6 +67,7 @@ class FakeProvider:
         return llm.StructuredResult(data=parsed.model_dump(mode="json"), raw_text="", model=model.id)
 
     async def converse(self, *, model, messages, tools, tool_choice="auto"):
+        """Pretend the agent loop is finished."""
         self.calls.append("agent_turn")
         return llm.AssistantTurn(
             content="done",
@@ -76,6 +79,7 @@ class FakeProvider:
 
 
 def pdf(text: str) -> bytes:
+    """Create a small real PDF containing the text."""
     with pymupdf.open() as doc:
         doc.new_page().insert_text((72, 72), text)
         return doc.tobytes()
@@ -84,6 +88,7 @@ def pdf(text: str) -> bytes:
 def conversation(
     sender: str = "cyber.cell@example.test", *, with_pdf: bool = True
 ) -> outlook.FetchedConversation:
+    """Create a fake email thread."""
     documents = {}
     if with_pdf:
         doc = outlook.FetchedDocument(
@@ -111,7 +116,7 @@ def conversation(
 
 @pytest.fixture
 def settings() -> config.Settings:
-    """Independent of any local .env."""
+    """Settings for tests, independent of your .env file."""
     return replace(
         config.Settings(),
         save_drafts_to_outlook=False,
@@ -123,7 +128,9 @@ def settings() -> config.Settings:
 
 @pytest.fixture
 def use_provider(monkeypatch):
+    """Let a test plug in the fake model."""
     def use(provider: FakeProvider) -> FakeProvider:
+        """Swap the real model for the fake one."""
         monkeypatch.setattr(api, "_provider", lambda _settings: provider)
         return provider
 

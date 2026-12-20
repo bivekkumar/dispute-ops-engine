@@ -13,7 +13,9 @@ from dispute.outlook import GRAPH_BASE_URL, OutlookClient, OutlookError
 
 
 def save(handler):
+    """Save a draft against a fake Microsoft server."""
     async def go():
+        """The async part of save()."""
         client = OutlookClient(
             OutlookSettings(mailbox="disputes@example.test"), max_attachment_bytes=1
         )
@@ -31,9 +33,11 @@ def save(handler):
 
 
 def test_creates_an_escaped_reply_draft():
+    """A draft is created safely and nothing is sent."""
     requests: list[httpx.Request] = []
 
     def handler(request):
+        """Fake server: no draft yet, then accept the new one."""
         requests.append(request)
         if request.method == "GET":
             return httpx.Response(200, json={"value": []})
@@ -48,9 +52,11 @@ def test_creates_an_escaped_reply_draft():
 
 
 def test_existing_draft_is_left_alone():
+    """No second draft is created."""
     methods: list[str] = []
 
     def handler(request):
+        """Fake server: a draft already exists."""
         methods.append(request.method)
         return httpx.Response(200, json={"value": [{"id": "old"}]})
 
@@ -59,7 +65,9 @@ def test_existing_draft_is_left_alone():
 
 
 def test_missing_permission_is_reported():
+    """A missing permission gives a clear error."""
     def handler(request):
+        """Fake server: refuse the save."""
         if request.method == "GET":
             return httpx.Response(200, json={"value": []})
         return httpx.Response(403)

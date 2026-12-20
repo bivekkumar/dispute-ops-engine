@@ -1,39 +1,15 @@
-"""The scheduled sync: every ``SCHEDULE_INTERVAL_MINUTES``, read the mailbox
-newest first, process up to ``SCHEDULE_EMAIL_LIMIT`` unprocessed emails, store
-their files and kept records, and never process an email twice.
+"""The scheduled sync: processes new mail automatically, each email once.
 
-One run, for one mail source (mailbox + folder):
+One run does this:
+1. Lock the mailbox, so two runs never overlap.
+2. Recover emails left unfinished by a crashed run.
+3. Find new emails and record them as "pending".
+4. Claim a batch of whole threads.
+5. Process each thread and save the results.
+6. Retry failures later; after the last retry mark them "needs_review".
+7. Delete old stored files.
 
-1. **Lock.** Take the source's run lock in ``sync_state`` (a lease, renewed
-   while working). If another run holds it, this run is skipped: runs never
-   overlap, even across processes or machines.
-2. **Lease sweep.** Emails left in ``processing`` by a crashed run whose claim
-   has expired count as a failed attempt (``lease_expired``) and are retried.
-3. **Discover.** List message IDs newest first (Graph paging), from a little
-   below the checkpoint, and insert unseen ones as ``pending``
-   (``ON CONFLICT DO NOTHING``: no duplicates). A backlog longer than the page
-   budget resumes on the next run, so old mail is never skipped. The first run
-   starts from ``SCHEDULE_FIRST_RUN_FROM`` (``now``: no backfill).
-4. **Claim** whole threads, newest first, up to the email limit, among
-   ``pending`` emails and ``failed`` ones whose retry time has come
-   (``FOR UPDATE SKIP LOCKED``). A thread is never split across runs.
-5. **Process** each claimed conversation with the same pipeline as
-   ``POST /run``, then in **one transaction**: an ``extraction_results`` row,
-   the PDFs and result JSON in object storage (``stored_files``), kept records
-   upserted into ``dispute_records``, and the emails marked ``done``.
-6. **Failures** wait ``SCHEDULE_RETRY_BACKOFF_MINUTES`` (15, 30, 60) between
-   tries, then become ``needs_review``. An email deleted from the mailbox
-   before processing becomes ``missing``.
-7. **Retention.** Delete stored objects past their retention days (PDFs 90,
-   result JSON 180); the rows stay, marked ``deleted_at``.
-
-What reaches the database: IDs, times, statuses, counts and error *kinds*
-(an exception class name), never mail content. The extracted records
-themselves go to ``dispute_records`` (by design) and the full result, file
-names included, into the private result JSON object.
-
-``python -m dispute.sync --once`` runs once; without ``--once`` it loops. Both
-read the real mailbox and call the model: approval rules apply as for ``/run``.
+Tracking tables hold only IDs, times and statuses, never email content.
 """
 
 from __future__ import annotations
@@ -81,19 +57,22 @@ log = logging.getLogger("dispute.sync")
 
 
 class MailSource(Protocol):
-    """What the sync needs from a mailbox. ``OutlookClient`` (with
-    ``immutable_ids=True``) is the real one; tests use a fake."""
+    """The mailbox functions the sync needs."""
 
     def iter_message_pages(
         self, *, since: datetime, before: datetime | None, page_size: int
-    ) -> AsyncIterator[MessagePage]: ...
+    ) -> AsyncIterator[MessagePage]:
+        """List emails page by page."""
+        ...
 
-    async def fetch_conversation(self, conversation_id: str) -> FetchedConversation | None: ...
+    async def fetch_conversation(self, conversation_id: str) -> FetchedConversation | None:
+        """Get one full thread."""
+        ...
 
 
 @dataclass(frozen=True)
 class KeptRow:
-    """One kept record, ready for ``dispute_records``."""
+    """One record ready to be saved in the database."""
 
     columns: dict[str, Any]  # standard + derived fields, by column name
     extras: dict[str, Any]  # the tenant's extra fields
@@ -102,8 +81,7 @@ class KeptRow:
 
 @dataclass(frozen=True)
 class Processed:
-    """One conversation's outcome, as the pipeline (``api.process_for_sync``)
-    reports it to the sync."""
+    """The outcome of processing one thread."""
 
     status: str  # completed | empty | failed
     result: dict[str, Any]  # the /run per-conversation result, JSON-ready
@@ -138,9 +116,7 @@ _INTS = {"layer"}
 def kept_row(
     record: Mapping[str, Any], output: Mapping[str, Any], extra_field_names: Sequence[str]
 ) -> KeptRow:
-    """Split a tenant-processed record into ``dispute_records`` columns, the
-    tenant's extras and the portal payload. Static portal fields (``bankName``
-    ...) are in ``output`` only."""
+    """Split a record into database columns, extra fields and client output."""
     return KeptRow(
         columns={k: v for k, v in record.items() if k in RECORD_COLUMNS},
         extras={name: record.get(name) for name in extra_field_names},
@@ -154,10 +130,12 @@ def kept_row(
 
 
 def _jsonable(value: Any) -> Any:
+    """Convert values such as dates into forms JSON can hold."""
     return json.loads(json.dumps(value, default=str))
 
 
 def _to_decimal(value: Any) -> Decimal | None:
+    """Convert to an exact decimal number, or None."""
     if value is None or isinstance(value, bool):
         return None
     try:
@@ -168,6 +146,7 @@ def _to_decimal(value: Any) -> Decimal | None:
 
 
 def _to_date(value: Any) -> date | None:
+    """Convert to a date, or None."""
     if isinstance(value, datetime):
         return value.date()
     if isinstance(value, date):
@@ -181,6 +160,7 @@ def _to_date(value: Any) -> date | None:
 
 
 def _to_int(value: Any) -> int | None:
+    """Convert to a whole number, or None."""
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, int):
@@ -192,6 +172,7 @@ def _to_int(value: Any) -> int | None:
 
 
 def _coerce(name: str, value: Any) -> Any:
+    """Convert a value to the type of its database column."""
     if name in _NUMERIC:
         return _to_decimal(value)
     if name in _DATES:
@@ -211,9 +192,7 @@ async def upsert_dispute_records(
     conversation_id: str,
     kept: Sequence[KeptRow],
 ) -> int:
-    """One row per UTR per conversation; re-processing updates it (the newest
-    extraction wins). Returns rows written. A record without a UTR cannot be
-    keyed and is skipped (Acme drops those before this point)."""
+    """Insert records, or update them if the same UTR was saved before."""
     written = 0
     update_cols = (RECORD_COLUMNS - {"utr"}) | {"result_id", "extra_fields", "output"}
     for row in kept:
@@ -249,11 +228,12 @@ async def upsert_dispute_records(
 
 
 class LockLost(RuntimeError):
-    """Another run took the lock (ours expired). Stop at once."""
+    """Another run took over, so this one must stop."""
 
 
 @dataclass(frozen=True)
 class _Email:
+    """One claimed email."""
     id: UUID
     graph_message_id: str
     conversation_id: str | None
@@ -263,6 +243,7 @@ class _Email:
 
 @dataclass
 class RunReport:
+    """Counts describing one run."""
     run_id: UUID | None
     status: str = "running"  # completed | partial | failed | skipped
     discovered: int = 0
@@ -279,16 +260,18 @@ class RunReport:
 
 
 def utcnow() -> datetime:
+    """The current time in UTC."""
     return datetime.now(UTC)
 
 
 def _error_kind(exc: BaseException) -> str:
-    """The class name only: exception messages can quote mail content."""
+    """Keep only the error's type name, because its message may contain email text."""
     return type(exc).__name__
 
 
 @dataclass
 class SyncService:
+    """Does the work of the scheduled sync."""
     engine: AsyncEngine
     store: ObjectStore
     mail_factory: MailFactory
@@ -306,16 +289,17 @@ class SyncService:
 
     @property
     def _lease(self) -> timedelta:
+        """How long a lock or claim stays valid."""
         return timedelta(minutes=self.settings.lock_lease_minutes)
 
     def _backoff(self, attempts: int) -> timedelta | None:
-        """Wait before the next try after ``attempts`` failed tries, or None
-        when the retries are used up (→ needs_review)."""
+        """How long to wait before the next retry, or None if no retries remain."""
         retries_used = attempts - 1
         delays = self.settings.retry_backoff_minutes
         return timedelta(minutes=delays[retries_used]) if retries_used < len(delays) else None
 
     async def ensure_source(self) -> tuple[UUID, datetime]:
+        """Register the mailbox in the database the first time it is seen."""
         async with self.engine.begin() as conn:
             await conn.execute(
                 pg_insert(mail_sources)
@@ -345,6 +329,7 @@ class SyncService:
     # -- lock ------------------------------------------------------------------
 
     async def _acquire(self, source_id: UUID, token: str) -> bool:
+        """Try to take the lock. Returns False if another run has it."""
         now = self.clock()
         async with self.engine.begin() as conn:
             got = await conn.execute(
@@ -362,6 +347,7 @@ class SyncService:
             return got.first() is not None
 
     async def _renew(self, source_id: UUID, token: str, run_id: UUID) -> None:
+        """Extend the lock while the run is still working."""
         now = self.clock()
         async with self.engine.begin() as conn:
             got = await conn.execute(
@@ -379,6 +365,7 @@ class SyncService:
             )
 
     async def _release(self, source_id: UUID, token: str) -> None:
+        """Give the lock back."""
         async with self.engine.begin() as conn:
             await conn.execute(
                 sa.update(sync_state)
@@ -397,8 +384,7 @@ class SyncService:
         kind: str,
         report: RunReport,
     ) -> None:
-        """Close each email's current attempt as ``outcome`` and schedule the
-        retry, or ``needs_review`` when the retries are used up."""
+        """Mark emails as failed and plan the retry."""
         now = self.clock()
         for e in rows:
             wait = self._backoff(e.attempt_count)
@@ -423,6 +409,7 @@ class SyncService:
     async def _close_attempt(
         self, conn: AsyncConnection, e: _Email, *, outcome: str, error_kind: str | None = None
     ) -> None:
+        """Record how one attempt ended."""
         await conn.execute(
             sa.update(email_attempts)
             .where(
@@ -435,6 +422,7 @@ class SyncService:
     # -- steps ---------------------------------------------------------------
 
     async def _sweep_leases(self, source_id: UUID, report: RunReport) -> None:
+        """Recover emails stuck because an earlier run stopped unexpectedly."""
         now = self.clock()
         async with self.engine.begin() as conn:
             rows = (
@@ -461,6 +449,7 @@ class SyncService:
     async def _discover(
         self, mail: MailSource, source_id: UUID, source_created_at: datetime, report: RunReport
     ) -> None:
+        """Find new emails since the last run."""
         s = self.settings
         async with self.engine.connect() as conn:
             state = (
@@ -470,6 +459,7 @@ class SyncService:
                     ).where(sync_state.c.source_id == source_id)
                 )
             ).one()
+        # The checkpoint is the "bookmark": how far we have already scanned.
         floor = s.first_run_floor(source_created_at) or source_created_at
         checkpoint = state.checkpoint_received_at or floor
         resume = state.scan_resume_before
@@ -477,6 +467,7 @@ class SyncService:
         budget = s.scan_max_pages
 
         def since() -> datetime:
+            """Start slightly before the bookmark, to catch late-arriving mail."""
             return max(checkpoint - overlap, floor)
 
         if resume is not None:
@@ -523,8 +514,7 @@ class SyncService:
         budget: int,
         report: RunReport,
     ) -> tuple[bool, datetime | None, datetime | None, int]:
-        """Read up to ``budget`` pages; insert unseen messages. Returns
-        (reached the end, oldest seen, newest seen, pages read)."""
+        """Read pages of the mailbox and record unseen emails."""
         pages = 0
         done = True
         oldest: datetime | None = None
@@ -570,12 +560,7 @@ class SyncService:
         return done, oldest, newest, pages
 
     async def _claim(self, source_id: UUID, run_id: UUID) -> list[_Email]:
-        """Claim whole threads, newest thread first (by its newest due email),
-        while the running email count stays within ``email_limit``. A thread is
-        never split across runs: each run fetches and extracts the full
-        conversation, so a split thread would be extracted twice. The
-        first thread is always taken, even when it alone is over the limit.
-        Emails without a conversation ID count as threads of one."""
+        """Reserve a batch of emails for this run, keeping each thread together."""
         now = self.clock()
         is_due = sa.and_(
             emails.c.source_id == source_id,
@@ -646,8 +631,7 @@ class SyncService:
         return claimed
 
     async def _unclaim(self, run_id: UUID) -> None:
-        """A run that stops early (lock lost, crash) hands back the emails it
-        claimed but never processed, without counting an attempt."""
+        """Hand back reserved emails that were never processed."""
         async with self.engine.begin() as conn:
             rows = (
                 await conn.execute(
@@ -685,6 +669,7 @@ class SyncService:
         group: list[_Email],
         report: RunReport,
     ) -> None:
+        """Fetch one thread, process it and save the outcome."""
         if not conversation_id:
             async with self.engine.begin() as conn:
                 await self._fail(conn, group, outcome="failed", kind="no_conversation_id", report=report)
@@ -697,6 +682,7 @@ class SyncService:
                 await self._fail(conn, group, outcome="failed", kind=f"fetch:{_error_kind(exc)}", report=report)
             return
 
+        # Some emails may have been deleted since we saw them.
         present = {m.message_id for m in fetched.bundle.messages} if fetched else set()
         gone = [e for e in group if e.graph_message_id not in present]
         live = [e for e in group if e.graph_message_id in present]
@@ -750,8 +736,7 @@ class SyncService:
         live: list[_Email],
         report: RunReport,
     ) -> None:
-        """Everything for one processed conversation, in the caller's
-        transaction: all of it is written, or none of it."""
+        """Save results, files and records in one transaction: all of it, or none."""
         now = self.clock()
         conversation_id = fetched.bundle.conversation_id
         status = processed.status if processed.status in ("completed", "empty") else "failed"
@@ -829,7 +814,7 @@ class SyncService:
         report.done += len(live)
 
     async def sweep_retention(self) -> int:
-        """Delete objects past retention; keep their rows (``deleted_at``)."""
+        """Delete stored files that are older than allowed."""
         s = self.settings
         now = self.clock()
         conditions = []
@@ -877,6 +862,7 @@ class SyncService:
     # -- one run ---------------------------------------------------------------
 
     async def run_once(self, *, trigger: str = "schedule") -> RunReport:
+        """Perform one complete sync run."""
         source_id, source_created_at = await self.ensure_source()
         token = f"{self.owner_base}:{uuid.uuid4().hex[:12]}"
         if not await self._acquire(source_id, token):
@@ -958,8 +944,7 @@ class SyncService:
     async def run_forever(
         self, stop: asyncio.Event, *, interval_seconds: float | None = None
     ) -> None:
-        """Start a run every interval (measured start to start). A run that
-        takes longer delays the next one; two runs never overlap."""
+        """Repeat runs on a timer until asked to stop."""
         interval = interval_seconds or self.settings.interval_minutes * 60
         loop = asyncio.get_running_loop()
         while not stop.is_set():
@@ -984,8 +969,7 @@ class SyncService:
 async def open_sync_service(
     settings: SyncSettings, processor: Processor, *, tenant_slug: str
 ) -> AsyncIterator[SyncService]:
-    """Engine, storage and a fresh Graph client per run (the access token is
-    cached per client and would expire in a long-running loop)."""
+    """Set up storage, database and mail for the sync, and clean up afterwards."""
     from dispute.db import make_engine
 
     if missing := settings.missing():
@@ -998,6 +982,7 @@ async def open_sync_service(
 
     @asynccontextmanager
     async def mail_factory() -> AsyncIterator[MailSource]:
+        """Open a fresh mailbox connection for each run."""
         async with OutlookClient(
             app.outlook, max_attachment_bytes=app.max_attachment_bytes, immutable_ids=True
         ) as client:
@@ -1025,6 +1010,7 @@ async def open_sync_service(
 
 
 def _iso(value: datetime | None) -> str | None:
+    """Format a time as text."""
     return value.isoformat() if value is not None else None
 
 
@@ -1036,13 +1022,7 @@ async def sync_status(
     email_limit: int,
     interval_minutes: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Counts, backlog, lock and last run for each mail source of a tenant.
-
-    Reads only; never registers a source or takes the lock. Returns IDs,
-    times, statuses and counts, never message content (the tracking tables
-    hold none). ``interval_minutes`` (when the scheduler is on) adds an
-    ``overdue`` flag: no successful run for more than two intervals.
-    """
+    """Collect progress numbers for GET /sync/status. Read only."""
     due = sa.and_(
         emails.c.status.in_(("pending", "failed")),
         sa.or_(emails.c.next_attempt_at.is_(None), emails.c.next_attempt_at <= now),
@@ -1163,10 +1143,11 @@ async def sync_status(
 
 
 async def run_scheduler(settings: SyncSettings, stop: asyncio.Event) -> None:
-    """The background task the API starts when ``SCHEDULER_ENABLED=true``."""
+    """The background job started by the API."""
     from dispute.api import WRAPPER, process_for_sync
 
     async def processor(fetched: FetchedConversation, mail: Any) -> Processed:
+        """Send each thread through the agents."""
         return await process_for_sync(fetched, settings.app, mail)
 
     async with open_sync_service(settings, processor, tenant_slug=WRAPPER.slug) as service:
@@ -1174,6 +1155,7 @@ async def run_scheduler(settings: SyncSettings, stop: asyncio.Event) -> None:
 
 
 def main() -> None:
+    """Command line: "python -m dispute.sync --once"."""
     parser = argparse.ArgumentParser(description="Scheduled mailbox sync (reads the real mailbox).")
     parser.add_argument("--once", action="store_true", help="run once and exit")
     args = parser.parse_args()
@@ -1181,9 +1163,11 @@ def main() -> None:
     settings = load_sync_settings()
 
     async def _main() -> None:
+        """The async part of main()."""
         from dispute.api import WRAPPER, process_for_sync
 
         async def processor(fetched: FetchedConversation, mail: Any) -> Processed:
+            """Send each thread through the agents."""
             return await process_for_sync(fetched, settings.app, mail)
 
         async with open_sync_service(settings, processor, tenant_slug=WRAPPER.slug) as service:

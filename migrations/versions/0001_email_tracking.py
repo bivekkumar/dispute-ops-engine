@@ -1,16 +1,8 @@
-"""email tracking: sources, sync state, runs, emails, attempts, results, files
+"""Version 0001: creates the tables that track emails and runs.
 
 Revision ID: 0001
 Revises:
 Create Date: 2026-11-02
-
-Every object goes in the ``dispute`` schema (``schema=SCHEMA``).
-
-Creates the scheduler's tracking tables only.
-
-Written by hand as a frozen copy of ``dispute/tables.py`` at this point in
-time; never import that module here, or editing it would rewrite history.
-No grants and no row-level security: both are per environment.
 """
 
 from __future__ import annotations
@@ -30,18 +22,22 @@ depends_on: str | Sequence[str] | None = None
 
 
 def _id() -> sa.Column:
+    """A standard ID column."""
     return sa.Column("id", UUID(as_uuid=True), server_default=sa.text("gen_random_uuid()"), nullable=False)
 
 
 def _now(name: str) -> sa.Column:
+    """A time column filled in automatically."""
     return sa.Column(name, sa.DateTime(timezone=True), server_default=sa.text("now()"), nullable=False)
 
 
 def _ts(name: str) -> sa.Column:
+    """An optional time column."""
     return sa.Column(name, sa.DateTime(timezone=True), nullable=True)
 
 
 def upgrade() -> None:
+    """Create the tables."""
     op.create_table(
         "mail_sources",
         _id(),
@@ -238,6 +234,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    """Remove the tables (undo)."""
     # Reverse order of creation (foreign keys). Indexes go with their tables.
     # The schema itself stays: it holds alembic_version.
     for table in (

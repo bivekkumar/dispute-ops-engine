@@ -1,7 +1,8 @@
-"""The supervisor agent: decides, for every conversation, which agents run.
+"""The supervisor agent: the "traffic police" of the system.
 
-It can pick extraction, a draft reply, both, or neither. It only routes: it
-never extracts values, writes replies or touches the mailbox.
+It reads each email thread and decides which agents should work on it:
+extract the dispute details, draft a reply, both, or neither.
+It only decides. It never pulls out values, writes replies or changes the mailbox.
 """
 
 from __future__ import annotations
@@ -14,10 +15,12 @@ from pydantic import BaseModel, ConfigDict
 from dispute.llm import ChatProvider, ModelSpec, StructuredOutputError
 from dispute.models import ConversationBundle
 
+# Limits on how much email text is sent to the model, to keep each call small and cheap.
 #: Per message, newest messages first.
 _MAX_BODY_CHARS = 4_000
 _MAX_MESSAGES = 6
 
+# The instructions given to the model. Editing this text changes how emails are routed.
 SUPERVISOR_SYSTEM_PROMPT = """\
 You are the supervisor of a dispute-handling team at a lending and payments company. \
 For each email conversation, decide which agents should work on it.
@@ -43,6 +46,7 @@ Give `reason` as one short sentence without names, account numbers or other \
 personal data."""
 
 
+# The exact answer shape the model must return.
 class _Decision(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -51,8 +55,10 @@ class _Decision(BaseModel):
     reason: str
 
 
+# The final routing decision used by the rest of the program.
 @dataclass(frozen=True)
 class Route:
+    """Which agents to run for one thread, and why."""
     extract: bool
     reply: bool
     reason: str
@@ -61,7 +67,11 @@ class Route:
 
 
 def render_conversation(bundle: ConversationBundle) -> str:
-    """The conversation as the supervisor and the reply agent read it."""
+    """Turn an email thread into plain text that the model can read.
+
+    Includes the subject, then for each recent message: sender, time, attachment names
+    and body. Attachment contents are NOT included.
+    """
     lines = [f"Subject: {bundle.subject or '(none)'}", ""]
     for message in bundle.messages[-_MAX_MESSAGES:]:
         body = message.body
@@ -77,9 +87,12 @@ def render_conversation(bundle: ConversationBundle) -> str:
 
 
 async def route(provider: ChatProvider, model: ModelSpec, bundle: ConversationBundle) -> Route:
-    """Ask the model for a route. Gateway errors propagate (the conversation
-    fails and can be retried). An unusable answer falls back to extraction only:
-    never lose a dispute, never draft a reply on a guess."""
+    """Ask the model which agents should handle this email thread.
+
+    If the model service is down, the error is raised so the thread can be retried.
+    If the model answers with something unreadable, we play safe: extract, but do not reply.
+    """
+    # Ask the model. "schema" forces it to answer with exactly: extract, reply, reason.
     try:
         result = await provider.structured(
             model=model,

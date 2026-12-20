@@ -1,4 +1,8 @@
-"""String tidying."""
+"""Small helpers that clean up text, amounts and dates.
+
+AI models and documents write values in many ways. These functions turn them
+into one standard form, using plain code so the result is always the same.
+"""
 
 from __future__ import annotations
 
@@ -15,8 +19,7 @@ _WHITESPACE_RE = re.compile(r"[ \t]+")
 
 
 def strip_or_none(value: Any) -> str | None:
-    """Trim, and treat an empty result as absent — a field that survived
-    extraction as ``"  "`` carries no more information than a missing one."""
+    """Trim spaces. Return None if nothing is left."""
     if value is None:
         return None
     stripped = str(value).strip()
@@ -24,17 +27,19 @@ def strip_or_none(value: Any) -> str | None:
 
 
 def upper(value: Any) -> str | None:
+    """Trim and convert to CAPITALS."""
     stripped = strip_or_none(value)
     return stripped.upper() if stripped is not None else None
 
 
 def lower(value: Any) -> str | None:
+    """Trim and convert to lower case."""
     stripped = strip_or_none(value)
     return stripped.lower() if stripped is not None else None
 
 
 def clean_html(value: Any) -> str:
-    """Strip tags and collapse runs of spaces, keeping line structure."""
+    """Turn an HTML email body into plain text."""
     text = _HTML_TAG_RE.sub(" ", str(value))
     text = text.replace("&nbsp;", " ").replace("&amp;", "&")
     lines = [_WHITESPACE_RE.sub(" ", line).strip() for line in text.splitlines()]
@@ -46,6 +51,7 @@ def clean_html(value: Any) -> str:
 #: field, and is reported as unparsed instead of as a huge dispute.
 MAX_AMOUNT = 1_000_000_000.0
 
+# The patterns below recognise money written in Indian or Western style.
 # One amount token: Indian (1,20,000) or Western (120,000) grouping, or plain
 # digits; an optional decimal part; an optional Indian unit word. Not taken
 # from the middle of another number ("12.5", "1,20") and not followed by more
@@ -71,6 +77,7 @@ _COMPOUND_GAP_RE = re.compile(r"^\s*(?:and|&|,)?\s*$", re.IGNORECASE)
 
 @dataclass(frozen=True)
 class _AmountToken:
+    """One number found in a piece of text, with what we know about it."""
     start: int
     end: int
     amount: Decimal  # the unit already applied
@@ -81,6 +88,7 @@ class _AmountToken:
 
 
 def _amount_tokens(text: str) -> list[_AmountToken]:
+    """Find every number in the text and note its currency and unit (lakh, crore)."""
     out = []
     for m in _AMOUNT_RE.finditer(text):
         before, after = text[max(0, m.start() - 12) : m.start()], text[m.end() :]
@@ -108,23 +116,11 @@ def _amount_tokens(text: str) -> list[_AmountToken]:
 
 
 def clean_number(value: Any, *, max_value: float = MAX_AMOUNT) -> float | None:
-    """The amount in a currency text span, as a float; ``None`` when there is
-    no unambiguous, plausible amount (the caller then keeps the model's own
-    value, and the raw text is stored either way).
+    """Read a money amount from text. Return None if it is not clear.
 
-    - Grouping and decimals: ``'₹ 1,20,000.50'`` → ``120000.5``,
-      ``'Rs. 45,000/-'`` → ``45000.0``.
-    - Indian units: ``'1.5 lakh'`` → ``150000.0``, ``'2 crore'`` → ``20000000.0``,
-      ``'1 crore 20 lakh'`` → ``12000000.0``. ``'Cr'`` alone is ``None``: in a
-      statement it means credit, not crore.
-    - One amount only, never digits joined across numbers: a range
-      ``'45,000 - 50,000'`` gives its first value ``45000.0``; a date or a
-      time inside the span is ignored.
-    - Rupees first: ``'Euro-1639/-(Rs.182601.58 /-)'`` → ``182601.58``. An
-      amount marked only in another currency is ``None``.
-    - Never negative: a hyphen is a separator (``'/-'``, ``'-500'`` → ``500.0``);
-      a negative or non-finite *number* is ``None``. Above ``max_value``
-      (default ₹100 crore) is ``None``.
+    Examples: "Rs. 45,000/-" gives 45000.0, and "1.5 lakh" gives 150000.0.
+    "Cr" alone is unclear (crore or credit), so it gives None.
+    Negative or unrealistically large values also give None.
     """
     if value is None or isinstance(value, bool):
         return None
@@ -133,6 +129,7 @@ def clean_number(value: Any, *, max_value: float = MAX_AMOUNT) -> float | None:
         if not math.isfinite(number) or number < 0 or number > max_value:
             return None
         return number
+    # Remove dates first, so their digits are not mistaken for money.
     text = _DATE_IN_AMOUNT_RE.sub(" ", str(value))
     tokens = [t for t in _amount_tokens(text) if not t.attached]
     first = next((i for i, t in enumerate(tokens) if t.currency == "inr"), None)
@@ -140,6 +137,7 @@ def clean_number(value: Any, *, max_value: float = MAX_AMOUNT) -> float | None:
         first = next((i for i, t in enumerate(tokens) if t.currency is None), None)
     if first is None or tokens[first].ambiguous:
         return None
+    # Add the parts of amounts such as "1 crore 20 lakh".
     total, last_unit = tokens[first].amount, tokens[first].unit
     # "1 crore 20 lakh", "1 lakh and 20,000": smaller parts directly after a unit.
     for prev, nxt in zip(tokens[first:], tokens[first + 1 :]):
@@ -160,14 +158,9 @@ _GROUPED_INT_RE = re.compile(r"\d{1,3}(?:,\d{2,3})+|\d+")
 
 
 def clean_int(value: Any) -> int | None:
-    """The one whole number in a text span, as a non-negative int; ``None``
-    when there isn't exactly one (the caller then keeps the model's value).
+    """Read one whole number from text, such as 2 from "Layer 2".
 
-    - ``'Layer 2'``, ``'2nd layer'``, ``'Layer : 3'`` → ``2``, ``2``, ``3``.
-    - Never negative: a hyphen is a separator, so ``'Layer-2'`` and
-      ``'Layer -2'`` → ``2``; a negative *number* is ``None``.
-    - Never digits joined across numbers: ``'Layer 1-2'``, ``'1 to 2'`` → ``None``.
-    - Not a whole number: ``'2.5'`` → ``None``; ``'Layer II'`` → ``None``.
+    Returns None if there is no number or more than one.
     """
     if value is None or isinstance(value, bool):
         return None
@@ -182,6 +175,7 @@ def clean_int(value: Any) -> int | None:
     return int(tokens[0].replace(",", ""))
 
 
+# Date helpers start here. Dates are read the Indian way: day first.
 _TOKEN_MAP = {"YYYY": "%Y", "MM": "%m", "DD": "%d"}
 
 _MONTHS = {
@@ -223,8 +217,7 @@ _DATE_PATTERNS = [
 
 
 def _day_first(text: str) -> date | None:
-    """The one date written in ``text``, read day-first; ``None`` when there
-    is none, it is impossible, or two different dates are present."""
+    """Find the single date written in the text. Return None if unclear."""
     found: set[date] = set()
     taken: list[tuple[int, int]] = []
     for pattern in _DATE_PATTERNS:
@@ -252,21 +245,10 @@ def clean_date(
     input_fmt: str | None = None,
     output_fmt: str = "YYYY-MM-DD",
 ) -> str | None:
-    """Reformat a date string, e.g. ``'12/03/2026'`` → ``'2026-03-12'``.
+    """Convert a date in any common format to YYYY-MM-DD.
 
-    With no ``input_fmt`` (the default), any common Indian way of writing a
-    date is read, always **day-first**:
-
-    - ``12-03-2026``, ``12/03/2026``, ``12.03.2026``, ``12/03/26`` (→ 2026);
-    - ``22 October 2026``, ``22-Oct-26``, ``22nd Oct, 2026``, ``Oct 22, 2026``;
-    - ``2026-03-12`` (year first is never ambiguous);
-    - a time next to the date is ignored (``12/03/2026 14:35:22``).
-
-    With ``input_fmt`` (``'DD-MM-YYYY'`` style), only that exact format is read.
-
-    Returns ``None`` for an unparseable or impossible date (``31-02-2026``),
-    or when the text holds two different dates (a range), rather than
-    raising: one bad date is a dropped field, not a failed run.
+    Example: "12/03/2026" gives "2026-03-12" (12 March).
+    Impossible dates, or two different dates, give None.
     """
     if value is None:
         return None
@@ -286,6 +268,7 @@ def clean_date(
 
 
 def _strptime_format(spec: str) -> str:
+    """Convert "DD-MM-YYYY" style into the codes Python understands."""
     out = spec
     for token, code in _TOKEN_MAP.items():
         out = out.replace(token, code)
@@ -293,6 +276,7 @@ def _strptime_format(spec: str) -> str:
 
 
 def _text(value: Any, *, case_sensitive: bool) -> str | None:
+    """Prepare a value for comparison, ignoring capitals unless asked not to."""
     if value is None:
         return None
     text = str(value)
@@ -300,20 +284,23 @@ def _text(value: Any, *, case_sensitive: bool) -> str | None:
 
 
 def _candidates(values: Iterable[str], *, case_sensitive: bool) -> list[str]:
+    """Prepare a list of values for comparison in the same way."""
     return [v if case_sensitive else v.casefold() for v in values]
 
 
 def is_present(value: Any) -> bool:
-    """True when there is a real value here — ``None`` and whitespace are not."""
+    """Return True if the value is not empty."""
     return value is not None and str(value).strip() != ""
 
 
 def in_list(value: Any, values: Iterable[str], *, case_sensitive: bool = False) -> bool:
+    """Return True if the value equals one of the listed values."""
     text = _text(value, case_sensitive=case_sensitive)
     return text is not None and text in _candidates(values, case_sensitive=case_sensitive)
 
 
 def has_prefix(value: Any, prefixes: Iterable[str], *, case_sensitive: bool = False) -> bool:
+    """Return True if the value starts with one of the prefixes."""
     text = _text(value, case_sensitive=case_sensitive)
     return text is not None and text.startswith(
         tuple(_candidates(prefixes, case_sensitive=case_sensitive))
@@ -321,6 +308,7 @@ def has_prefix(value: Any, prefixes: Iterable[str], *, case_sensitive: bool = Fa
 
 
 def has_suffix(value: Any, suffixes: Iterable[str], *, case_sensitive: bool = False) -> bool:
+    """Return True if the value ends with one of the suffixes."""
     text = _text(value, case_sensitive=case_sensitive)
     return text is not None and text.endswith(
         tuple(_candidates(suffixes, case_sensitive=case_sensitive))
@@ -328,7 +316,7 @@ def has_suffix(value: Any, suffixes: Iterable[str], *, case_sensitive: bool = Fa
 
 
 def contains_any(value: Any, needles: Iterable[str], *, case_sensitive: bool = False) -> bool:
-    """Literal substring test — not a regex. Use :func:`search_any` for patterns."""
+    """Return True if any of the words appears inside the value."""
     text = _text(value, case_sensitive=case_sensitive)
     if text is None:
         return False
@@ -336,11 +324,7 @@ def contains_any(value: Any, needles: Iterable[str], *, case_sensitive: bool = F
 
 
 def fullmatch_any(value: Any, patterns: Iterable[str], *, case_sensitive: bool = False) -> bool:
-    """True when the value matches one of ``patterns`` **in its entirety**.
-
-    This is the one to use for format validation ("is this a well-formed UTR"),
-    because a partial match would accept a UTR with garbage appended.
-    """
+    """Return True if the WHOLE value matches one of the patterns. Used to check formats."""
     if value is None:
         return False
     flags = 0 if case_sensitive else re.IGNORECASE
@@ -348,11 +332,7 @@ def fullmatch_any(value: Any, patterns: Iterable[str], *, case_sensitive: bool =
 
 
 def search_any(value: Any, patterns: Iterable[str], *, case_sensitive: bool = False) -> bool:
-    """True when one of ``patterns`` matches **anywhere inside** the value.
-
-    This is the one to use for spotting something within free text ("does this
-    sender line mention a postmaster"), never for format validation.
-    """
+    """Return True if a pattern appears ANYWHERE in the value. Used to spot words in text."""
     if value is None:
         return False
     flags = 0 if case_sensitive else re.IGNORECASE

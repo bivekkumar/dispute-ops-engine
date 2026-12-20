@@ -1,18 +1,6 @@
-"""Alembic environment for the dispute-service tracking schema.
+"""Setup file that Alembic uses to create and update the database tables.
 
-Scope: Alembic owns exactly one schema, ``dispute``. Its version table lives
-there too, and autogenerate ignores every other schema, so it can never
-propose changing or dropping tables that belong to other applications.
-
-Connection: ``DATABASE_URL`` (``postgresql+asyncpg://user:pass@host:port/db``)
-from the environment or ``.env``. TLS from ``DB_SSL_MODE`` (``disable``,
-``require`` or ``verify-full``) and ``DB_SSL_ROOT_CERT`` (the managed Postgres CA bundle,
-for ``verify-full``).
-
-Side effect: every command that connects creates the empty ``dispute``
-schema if it is missing, because the version table has to live somewhere.
-Point it at local Postgres until a reviewed production rollout. Generating SQL
-for review (``--sql``) needs no connection and no credentials.
+It only touches the "dispute" schema. Run "alembic upgrade head" to apply.
 """
 
 from __future__ import annotations
@@ -45,6 +33,7 @@ target_metadata = metadata
 
 
 def _database_url() -> str:
+    """Read DATABASE_URL."""
     url = os.environ.get("DATABASE_URL", "").strip()
     if not url:
         raise RuntimeError(
@@ -54,6 +43,7 @@ def _database_url() -> str:
 
 
 def _ssl_arg() -> ssl.SSLContext | bool:
+    """Choose the encryption setting."""
     mode = os.environ.get("DB_SSL_MODE", "disable").strip().lower()
     if mode == "disable":
         return False
@@ -70,13 +60,14 @@ def _ssl_arg() -> ssl.SSLContext | bool:
 
 
 def include_name(name: str | None, type_: str, parent_names: Mapping[str, str | None]) -> bool:
-    """Autogenerate looks at the ``dispute`` schema and nothing else."""
+    """Ignore every schema except ours."""
     if type_ == "schema":
         return name == SCHEMA
     return True
 
 
 def _configure(**kwargs: object) -> None:
+    """Common Alembic settings."""
     context.configure(
         target_metadata=target_metadata,
         version_table_schema=SCHEMA,
@@ -87,13 +78,14 @@ def _configure(**kwargs: object) -> None:
 
 
 def _run() -> None:
+    """Create the schema if needed, then apply the changes."""
     with context.begin_transaction():
         context.execute(f'CREATE SCHEMA IF NOT EXISTS "{SCHEMA}"')
         context.run_migrations()
 
 
 def run_migrations_offline() -> None:
-    """``--sql``: print the SQL instead of running it. Only the dialect matters."""
+    """Print the SQL instead of running it."""
     _configure(
         url=os.environ.get("DATABASE_URL", "").strip() or "postgresql+asyncpg://",
         literal_binds=True,
@@ -103,11 +95,13 @@ def run_migrations_offline() -> None:
 
 
 def _run_online(connection: Connection) -> None:
+    """Apply the changes on an open connection."""
     _configure(connection=connection)
     _run()
 
 
 async def run_migrations_online() -> None:
+    """Connect to the database and apply the changes."""
     section = dict(config.get_section(config.config_ini_section) or {})
     # Set on the dict, not via set_main_option, so a '%' in the password is
     # never treated as ini interpolation.

@@ -1,15 +1,6 @@
-"""Read a mailbox over Microsoft Graph.
+"""Talks to Outlook through Microsoft Graph: log in, read emails and PDFs, save drafts.
 
-OAuth2 client-credentials against Azure AD, then
-``GET /users/{mailbox}/mailFolders/{folder}/messages``. The app registration
-needs the **application** permission ``Mail.Read`` (not delegated), with admin
-consent granted on the tenant.
-
-The client itself keeps no state. ``fetch`` (manual ``/run``) asks for
-messages newer than ``lookback_days`` and returns them with every PDF
-attachment's bytes already downloaded. The scheduled sync (``dispute.sync``)
-keeps its cursor in Postgres and uses ``iter_message_pages`` (discovery, IDs
-only) and ``fetch_conversation`` (one thread, with PDFs).
+It can never send an email: there is no send function in this file.
 """
 
 from __future__ import annotations
@@ -28,6 +19,7 @@ from dispute.config import OutlookSettings
 from dispute.models import ConversationBundle, SourceDocument, SourceMessage
 from dispute.toolkit import clean_html
 
+# Microsoft's web addresses for mail and for login.
 GRAPH_BASE_URL = "https://graph.microsoft.com/v1.0"
 TOKEN_URL = "https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"
 
@@ -38,12 +30,12 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 class OutlookError(RuntimeError):
-    """Graph said no. Carries enough to tell a bad secret from a bad mailbox."""
+    """Microsoft rejected a request."""
 
 
 @dataclass
 class FetchedDocument:
-    """One attachment, already downloaded."""
+    """A downloaded attachment."""
 
     doc_id: str
     file_name: str
@@ -53,13 +45,14 @@ class FetchedDocument:
 
 @dataclass
 class FetchedConversation:
+    """One email thread with its downloaded files."""
     bundle: ConversationBundle
     documents: dict[str, FetchedDocument] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
 class MessageRef:
-    """One message as the scheduled sync's discovery sees it: IDs and time only."""
+    """Only the ID and time of an email, used to spot new mail."""
 
     message_id: str
     internet_message_id: str | None
@@ -69,6 +62,7 @@ class MessageRef:
 
 @dataclass(frozen=True)
 class MessagePage:
+    """One page of a long email list."""
     messages: list[MessageRef]
     has_more: bool  # Graph returned an @odata.nextLink
 
@@ -79,14 +73,17 @@ _MESSAGE_FIELDS = "id,conversationId,subject,body,from,receivedDateTime,hasAttac
 
 
 def _graph_time(when: datetime) -> str:
+    """Write a time the way Microsoft expects it."""
     return when.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _parse_time(raw: str) -> datetime:
+    """Read a time sent by Microsoft."""
     return datetime.fromisoformat(raw.replace("Z", "+00:00"))
 
 
 class OutlookClient:
+    """The connection to one mailbox."""
     def __init__(
         self,
         settings: OutlookSettings,
@@ -94,9 +91,7 @@ class OutlookClient:
         max_attachment_bytes: int,
         immutable_ids: bool = False,
     ) -> None:
-        """``immutable_ids=True`` (the scheduled sync) asks Graph for IDs that
-        survive a message being moved between folders, so a tracked message
-        keeps its ID. The manual ``/run`` leaves it off, as before."""
+        """Set up the connection."""
         self._s = settings
         self._max_bytes = max_attachment_bytes
         self._client = httpx.AsyncClient(base_url=GRAPH_BASE_URL, timeout=60.0)
@@ -104,19 +99,21 @@ class OutlookClient:
         self._headers = {"Prefer": 'IdType="ImmutableId"'} if immutable_ids else {}
 
     async def aclose(self) -> None:
+        """Close the connection."""
         await self._client.aclose()
 
     async def __aenter__(self) -> OutlookClient:
+        """Allow "async with OutlookClient(...)"."""
         return self
 
     async def __aexit__(self, *exc: object) -> None:
+        """Close automatically at the end of "async with"."""
         await self.aclose()
 
     # -- auth ---------------------------------------------------------------
 
     async def access_token(self) -> str:
-        """Cached for the life of this client. A run is short enough that a
-        token minted at the start is still valid at the end."""
+        """Log in to Microsoft and keep the token for later requests."""
         if self._token is not None:
             return self._token
         missing = self._s.missing()
@@ -141,8 +138,7 @@ class OutlookClient:
         return self._token
 
     async def _get(self, url: str, **params: str) -> dict[str, Any]:
-        """``url`` is a Graph path, or an absolute ``@odata.nextLink`` (which
-        already carries its query, so no ``params``)."""
+        """Make one read request, with clear error messages."""
         token = await self.access_token()
         resp = await self._client.get(
             url,
@@ -163,17 +159,19 @@ class OutlookClient:
     # -- drafts --------------------------------------------------------------
 
     async def save_reply_draft(self, *, message_id: str, conversation_id: str, body: str) -> str:
-        """Save ``body`` as a reply draft to ``message_id``. Never sends.
+        """Save a reply in the Drafts folder. It is NOT sent.
 
-        Returns ``exists`` without writing when the conversation already has a
-        draft, so a re-run or a retry doesn't pile up copies."""
+        If the thread already has a draft, nothing is written, so re-runs do not create copies.
+        """
         quoted = conversation_id.replace("'", "''")
+        # Look for an existing draft first.
         existing = await self._get(
             f"/users/{self._s.mailbox}/mailFolders/drafts/messages",
             **{"$filter": f"conversationId eq '{quoted}'", "$top": "1", "$select": "id"},
         )
         if existing.get("value"):
             return "exists"
+        # Make the text safe to place inside an HTML email.
         content = html.escape(body).replace("\n", "<br>")
         resp = await self._client.post(
             f"/users/{self._s.mailbox}/messages/{message_id}/createReply",
@@ -189,9 +187,7 @@ class OutlookClient:
     # -- reading ------------------------------------------------------------
 
     async def ping(self) -> dict[str, Any]:
-        """Prove the credentials, the mailbox and the folder work, without
-        reading mail. Reads folder metadata rather than ``/users/{mailbox}``,
-        which would need ``User.Read.All`` on top of ``Mail.Read``."""
+        """Check the login and the mailbox without reading any email."""
         data = await self._get(
             f"/users/{self._s.mailbox}/mailFolders/{self._s.folder}",
             **{"$select": "displayName,totalItemCount,unreadItemCount"},
@@ -204,8 +200,7 @@ class OutlookClient:
         }
 
     async def fetch(self, *, limit: int, lookback_days: int) -> list[FetchedConversation]:
-        """Messages newer than ``lookback_days``, grouped into conversations,
-        with every eligible PDF attachment downloaded."""
+        """Get recent emails, grouped into threads."""
         since = datetime.now(UTC) - timedelta(days=lookback_days)
         payload = await self._get(
             f"/users/{self._s.mailbox}/mailFolders/{self._s.folder}/messages",
@@ -229,7 +224,7 @@ class OutlookClient:
     async def _build_conversation(
         self, conversation_id: str, raw: list[dict[str, Any]]
     ) -> FetchedConversation:
-        """Raw Graph messages of one conversation → bundle + downloaded PDFs."""
+        """Turn Microsoft's raw data into our thread object and download the PDFs."""
         raw.sort(key=lambda m: m["receivedDateTime"])
         documents: dict[str, FetchedDocument] = {}
         messages: list[SourceMessage] = []
@@ -266,9 +261,7 @@ class OutlookClient:
     async def iter_message_pages(
         self, *, since: datetime, before: datetime | None, page_size: int
     ) -> AsyncIterator[MessagePage]:
-        """Messages received in ``[since, before)``, newest first, one Graph
-        page at a time, following ``@odata.nextLink`` until the end. The caller
-        stops early by leaving the loop (its page budget)."""
+        """List emails page by page, newest first (IDs and times only)."""
         flt = f"receivedDateTime ge {_graph_time(since)}"
         if before is not None:
             flt += f" and receivedDateTime lt {_graph_time(before)}"
@@ -296,8 +289,7 @@ class OutlookClient:
             )
 
     async def fetch_conversation(self, conversation_id: str) -> FetchedConversation | None:
-        """Every message of one conversation in the folder (with its PDFs), or
-        None when none is left (deleted or moved away)."""
+        """Get every email of one thread."""
         quoted = conversation_id.replace("'", "''")
         url: str | None = f"/users/{self._s.mailbox}/mailFolders/{self._s.folder}/messages"
         params: dict[str, str] = {
@@ -315,9 +307,7 @@ class OutlookClient:
         return await self._build_conversation(conversation_id, raw)
 
     async def _attachments(self, message_id: str) -> list[FetchedDocument]:
-        """Only non-inline PDFs under the size cap. The cap is what stops a
-        mail-merge signature image or a 40MB scanned bundle being pulled into
-        memory on every poll."""
+        """Download the PDF attachments of one email. Other files and very large files are skipped."""
         payload = await self._get(
             f"/users/{self._s.mailbox}/messages/{message_id}/attachments",
             **{"$select": "id,name,contentType,size,isInline"},

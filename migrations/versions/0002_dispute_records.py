@@ -1,16 +1,10 @@
-"""dispute records: one row per kept record, in the dispute schema
+"""Version 0002: creates the table that holds kept dispute records.
+
+This table contains personal data, so limit who can read it.
 
 Revision ID: 0002
 Revises: 0001
 Create Date: 2026-11-23
-
-Kept records are saved with every field, including the virtual account and
-the transaction date.
-
-Written by hand as a frozen copy of ``dispute/tables.py`` at this point in
-time; never import that module here. No grants and no row-level security
-(per environment). This table holds personal data, so restrict access to the
-application role.
 """
 
 from __future__ import annotations
@@ -30,10 +24,12 @@ depends_on: str | Sequence[str] | None = None
 
 
 def _text(name: str) -> sa.Column:
+    """An optional text column."""
     return sa.Column(name, sa.Text(), nullable=True)
 
 
 def upgrade() -> None:
+    """Create the table."""
     op.create_table(
         "dispute_records",
         sa.Column("id", UUID(as_uuid=True), server_default=sa.text("gen_random_uuid()"), nullable=False),
@@ -96,5 +92,6 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    """Remove the table (undo)."""
     # Indexes go with the table; 0001's tables are untouched.
     op.drop_table("dispute_records", schema=SCHEMA)

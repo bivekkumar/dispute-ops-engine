@@ -1,9 +1,6 @@
-"""Settings, from the environment. No YAML, no config files.
+"""All settings, read from environment variables or the .env file.
 
-Everything the engine needs to run is either an environment variable (set in
-``.env``) or a constant in ``tenant.py``. Secrets — the Azure client secret,
-the LLM API key — are read from the environment and never written to disk
-by this code.
+Nothing secret is written in the code. See .env.example for every variable.
 """
 
 from __future__ import annotations
@@ -23,15 +20,18 @@ load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
 
 
 def _env(name: str, default: str = "") -> str:
+    """Read one environment variable as text."""
     return os.environ.get(name, default).strip()
 
 
 def _int(name: str, default: int) -> int:
+    """Read one environment variable as a whole number."""
     raw = _env(name)
     return int(raw) if raw else default
 
 
 def _bool(name: str, default: bool) -> bool:
+    """Read one environment variable as true or false."""
     raw = _env(name).lower()
     if not raw:
         return default
@@ -44,15 +44,7 @@ def _bool(name: str, default: bool) -> bool:
 
 @dataclass(frozen=True)
 class StorageSettings:
-    """S3-compatible object storage for result JSON and PDF attachments.
-
-    MinIO locally, the organisation's S3 storage in production: the same code,
-    switched by these variables only. Used by the scheduled sync; the manual
-    ``POST /run`` never touches storage.
-
-    Credentials are optional: when both are empty, boto3's default chain is
-    used (an IAM role in AWS), so production needs no key in the environment.
-    """
+    """Where result files and PDFs are stored (AWS S3, or MinIO on your own computer)."""
 
     #: Empty for AWS S3; ``http://127.0.0.1:9000`` for local MinIO.
     endpoint_url: str = field(default_factory=lambda: _env("S3_ENDPOINT_URL"))
@@ -74,6 +66,7 @@ class StorageSettings:
     store_attachments: bool = field(default_factory=lambda: _bool("STORE_ATTACHMENTS", True))
 
     def missing(self) -> list[str]:
+        """List the required storage settings that are not filled in."""
         out = [] if self.bucket else ["S3_BUCKET"]
         # One key without the other is a configuration mistake, not "use the role".
         if bool(self.access_key_id) != bool(self.secret_access_key):
@@ -85,11 +78,7 @@ class StorageSettings:
 
 @dataclass(frozen=True)
 class OutlookSettings:
-    """Azure AD app registration + which mailbox to read.
-
-    The app needs the ``Mail.Read`` *application* permission (not delegated),
-    granted admin consent on the tenant.
-    """
+    """Login details for Microsoft and the mailbox to read."""
 
     azure_tenant_id: str = field(default_factory=lambda: _env("AZURE_TENANT_ID"))
     client_id: str = field(default_factory=lambda: _env("AZURE_CLIENT_ID"))
@@ -98,6 +87,7 @@ class OutlookSettings:
     folder: str = field(default_factory=lambda: _env("OUTLOOK_FOLDER", "Inbox"))
 
     def missing(self) -> list[str]:
+        """List the required Outlook settings that are not filled in."""
         names = {
             "AZURE_TENANT_ID": self.azure_tenant_id,
             "AZURE_CLIENT_ID": self.client_id,
@@ -108,6 +98,7 @@ class OutlookSettings:
 
 
 def _minutes_list(name: str, default: str) -> tuple[int, ...]:
+    """Read a list such as "15,30,60" as numbers of minutes."""
     raw = _env(name, default)
     try:
         values = tuple(int(part) for part in raw.split(",") if part.strip())
@@ -119,6 +110,7 @@ def _minutes_list(name: str, default: str) -> tuple[int, ...]:
 
 
 def _at_least(name: str, default: int, minimum: int) -> int:
+    """Read a whole number and reject it if it is below the minimum."""
     value = _int(name, default)
     if value < minimum:
         raise ValueError(f"{name} must be a whole number >= {minimum}, got {value}")
@@ -127,8 +119,7 @@ def _at_least(name: str, default: int, minimum: int) -> int:
 
 @dataclass(frozen=True)
 class DatabaseSettings:
-    """PostgreSQL for the scheduled sync (schema ``dispute``). Same variables
-    as ``migrations/env.py``."""
+    """How to connect to the PostgreSQL database."""
 
     url: str = field(default_factory=lambda: _env("DATABASE_URL"), repr=False)
     #: ``disable`` (local), ``require`` or ``verify-full`` (managed Postgres).
@@ -136,6 +127,7 @@ class DatabaseSettings:
     ssl_root_cert: str = field(default_factory=lambda: _env("DB_SSL_ROOT_CERT"))
 
     def missing(self) -> list[str]:
+        """List database settings that are missing or wrong."""
         out = [] if self.url else ["DATABASE_URL"]
         if self.ssl_mode not in ("disable", "require", "verify-full"):
             out.append("DB_SSL_MODE (disable, require or verify-full)")
@@ -144,9 +136,7 @@ class DatabaseSettings:
 
 @dataclass(frozen=True)
 class SchedulerSettings:
-    """The scheduled sync. Off unless ``SCHEDULER_ENABLED=true``; values are
-    validated when settings load, so a bad one stops startup instead of
-    misbehaving later."""
+    """Options for the scheduled sync: how often, how many emails, when to retry."""
 
     enabled: bool = field(default_factory=lambda: _bool("SCHEDULER_ENABLED", False))
     #: Minutes between run starts. A run longer than this delays the next one;
@@ -181,12 +171,12 @@ class SchedulerSettings:
     )
 
     def __post_init__(self) -> None:
+        """Check the start date as soon as settings load, so mistakes show up early."""
         if self.first_run_from.lower() != "now":
             self.first_run_floor(None)  # raises on a bad value
 
     def first_run_floor(self, source_created_at: datetime | None) -> datetime | None:
-        """The oldest receive time the sync will ever look at. ``now`` means
-        the moment the mail source was first registered (its ``created_at``)."""
+        """The oldest email the sync will ever look at."""
         if self.first_run_from.lower() == "now":
             return source_created_at
         try:
@@ -203,6 +193,7 @@ class SchedulerSettings:
 
 @dataclass(frozen=True)
 class Settings:
+    """The main settings: mailbox, AI models, reading of PDFs and limits."""
     outlook: OutlookSettings = field(default_factory=OutlookSettings)
 
     llm_base_url: str = field(
@@ -263,20 +254,22 @@ class Settings:
     )
 
     def model(self, name: str) -> ModelSpec:
+        """Return the model chosen for a job, for example "extract" or "reply"."""
         return ModelSpec(id=getattr(self, f"{name}_model"))
 
     def missing(self) -> list[str]:
+        """List the settings needed before any email can be processed."""
         return self.outlook.missing() + ([] if self.llm_api_key else ["LLM_API_KEY"])
 
 
 def load_settings() -> Settings:
+    """Read the main settings."""
     return Settings()
 
 
 @dataclass(frozen=True)
 class SyncSettings:
-    """Everything the scheduled sync needs. Kept apart from ``Settings`` so the
-    manual ``POST /run`` never parses (or fails on) a scheduler variable."""
+    """Everything the scheduled sync needs, grouped together."""
 
     app: Settings = field(default_factory=Settings)
     database: DatabaseSettings = field(default_factory=DatabaseSettings)
@@ -284,14 +277,15 @@ class SyncSettings:
     scheduler: SchedulerSettings = field(default_factory=SchedulerSettings)
 
     def missing(self) -> list[str]:
+        """List every missing setting across the groups."""
         return self.app.missing() + self.database.missing() + self.storage.missing()
 
 
 def load_sync_settings() -> SyncSettings:
+    """Read the settings for the scheduled sync."""
     return SyncSettings()
 
 
 def scheduler_enabled() -> bool:
-    """Read only ``SCHEDULER_ENABLED``, so the API's startup never parses the
-    other scheduler variables while the scheduler is off."""
+    """Is the scheduled sync switched on?"""
     return _bool("SCHEDULER_ENABLED", False)

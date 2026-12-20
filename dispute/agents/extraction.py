@@ -1,25 +1,12 @@
-"""The extraction agent: a budgeted, tool-using loop for one conversation.
+"""The extraction agent: finds dispute records in one email thread.
 
-One conversation bundle in, a list of raw standard records out. The model is
-given two tools — read a document's text, extract dispute records — and decides
-which documents are worth reading, with which OCR strategy, whether a document
-needs re-reading, and when it has enough to extract.
+It works in two stages:
+1. The simple path (no decisions by the model): read every attachment, extract once.
+2. Only if that struggled, an agent loop: the model chooses tools to call
+   (read a document again, extract again) until it is happy or runs out of budget.
 
-**What it is not allowed to decide.** It does not normalize, validate, filter,
-dedupe, judge required-ness, or author field values. Those are the tenant
-wrapper's, and they are deterministic on purpose. It also never touches a
-mailbox, a cursor or a sink: scheduling and delivery stay outside, so no
-irreversible write is ever downstream of a model's judgement.
-
-**The deterministic floor runs first, every time.** Only a bundle that it
-could not handle — OCR fell back or failed, an oversized document, many
-documents, or zero records — reaches the model at all. Exhausting the
-budget after that is not a failure either. If records
-exist, they are returned. If not, the loop falls back to reading every document
-with the default strategy and extracting once — through the same tool handlers,
-in plain Python, no model involved. So the loop can only ever improve on the
-plain pipeline, even when the model
-has a bad day.
+The model never edits values or decides which records are valid. The client rules
+in tenant.py do that, in plain code.
 """
 
 from __future__ import annotations
@@ -47,6 +34,7 @@ from dispute.tools import (
 log = logging.getLogger(__name__)
 
 #: More documents than this in one bundle counts as difficult.
+# A thread with more attachments than this is treated as a hard case.
 MANY_DOCUMENTS = 6
 
 #: The floor: read everything with the default strategy, extract once.
@@ -55,16 +43,7 @@ DeterministicFallback = Callable[[RunState], Awaitable[None]]
 
 @dataclass(frozen=True)
 class AgentBudget:
-    """Hard ceilings for one conversation.
-
-    Every one of these is a *stop*, not a warning. An agent loop without them
-    can spend without bound on a single pathological document, and the failure
-    mode is a bill rather than an exception — which is exactly the kind of thing
-    nobody notices until the end of the month.
-
-    ``max_calls_per_tool`` withdraws that one tool once reached rather than
-    ending the run: twelve reads is no reason to stop the model extracting.
-    """
+    """Spending limits for the agent loop, so it can never run forever."""
 
     max_iterations: int = 8
     max_tool_calls: int = 16
@@ -77,6 +56,7 @@ class AgentBudget:
 
 @dataclass(frozen=True)
 class OrchestratorResult:
+    """What the extraction agent hands back: the records plus how the run went."""
     records: list[dict[str, Any]]
     status: str  # completed | completed_truncated | fallback | deterministic | failed
     iterations: int
@@ -101,6 +81,11 @@ async def run_conversation(
     budget: AgentBudget | None = None,
     fallback: DeterministicFallback | None = None,
 ) -> OrchestratorResult:
+    """The agent loop: the model picks tools until it finishes or hits a limit.
+
+    Each round: ask the model what to do, run the tools it asked for,
+    show it the results, and repeat.
+    """
     budget = budget or AgentBudget()
     started = time.monotonic()
     messages: list[dict[str, Any]] = [
@@ -108,12 +93,14 @@ async def run_conversation(
         {"role": "user", "content": user_prompt},
     ]
 
+    # Memory for this run: calls already made, errors in a row, and tools switched off.
     seen_calls: dict[str, dict[str, Any]] = {}
     consecutive_errors: dict[str, int] = {}
     disabled: set[str] = set()
     iterations = 0
     limit_hit: str | None = None
 
+    # Keep going until the model is done or a limit is reached.
     while True:
         limit_hit = _budget_exceeded(budget, state, iterations, started)
         if limit_hit:
@@ -123,6 +110,7 @@ async def run_conversation(
             break
 
         iterations += 1
+        # Ask the model for its next step.
         turn = await provider.converse(
             model=model,
             messages=messages,
@@ -131,6 +119,7 @@ async def run_conversation(
         state.add_cost(turn.cost_usd)
         messages.append(turn.raw_message)
 
+        # No tool requested means the model thinks it is finished.
         if not turn.tool_calls:
             # Terminal only once extraction has actually happened. A model that
             # stops early without calling the extractor has produced nothing,
@@ -148,6 +137,7 @@ async def run_conversation(
             )
             continue
 
+        # Run each requested tool and give the result back to the model.
         for call in turn.tool_calls:
             content = await _run_one_tool(
                 call, tools, state, budget, seen_calls, consecutive_errors, disabled
@@ -168,7 +158,11 @@ async def _run_one_tool(
     consecutive_errors: dict[str, int],
     disabled: set[str],
 ) -> dict[str, Any]:
-    """Run one tool call and return whatever the model should see about it."""
+    """Run a single tool the model asked for and return what the model should see.
+
+    Handles the awkward cases: unknown tool, repeated call, too many calls,
+    or a tool that keeps failing.
+    """
     try:
         spec = tools.get(call.name)
     except ToolInputError as exc:
@@ -176,6 +170,7 @@ async def _run_one_tool(
     if call.name in disabled:
         return {"error": f"{call.name} is no longer available in this run."}
 
+    # Skip work if the model asks for exactly the same thing twice.
     fingerprint = _fingerprint(call)
     if fingerprint in seen_calls:
         # Repeating an identical call means the model is looping rather than
@@ -186,6 +181,7 @@ async def _run_one_tool(
             "note": "You already made this exact call; the result is unchanged.",
         }
 
+    # Count the call, and switch the tool off once it reaches its limit.
     state.note_tool_call(call.name)
     cap = budget.max_calls_per_tool.get(call.name)
     if cap is not None and state.calls_per_tool[call.name] >= cap:
@@ -217,6 +213,7 @@ async def _run_one_tool(
 
 
 def _fingerprint(call: ToolCall) -> str:
+    """Make a short ID for a tool call, so identical calls can be spotted."""
     try:
         canonical = json.dumps(json.loads(call.arguments or "{}"), sort_keys=True)
     except json.JSONDecodeError:
@@ -227,6 +224,7 @@ def _fingerprint(call: ToolCall) -> str:
 def _budget_exceeded(
     budget: AgentBudget, state: RunState, iterations: int, started: float
 ) -> str | None:
+    """Return the name of the first limit that has been reached, or None."""
     if iterations >= budget.max_iterations:
         return "max_iterations"
     if state.tool_calls_made >= budget.max_tool_calls:
@@ -244,6 +242,7 @@ async def _finish_on_budget(
     limit_hit: str | None,
     fallback: DeterministicFallback | None,
 ) -> OrchestratorResult:
+    """Decide what to return after a limit stopped the loop."""
     if state.extraction_ran and (state.records or fallback is None):
         log.warning("orchestrator hit %s after extracting; returning that result", limit_hit)
         return _result(state, "completed_truncated", iterations, limit_hit=limit_hit)
@@ -267,6 +266,7 @@ def _result(
     limit_hit: str | None,
     error: str | None = None,
 ) -> OrchestratorResult:
+    """Package the current progress into an OrchestratorResult."""
     return OrchestratorResult(
         records=list(state.records),
         status=status,
@@ -288,11 +288,13 @@ def _result(
 
 
 def deterministic_floor(tools: ToolRegistry, document_ids: Sequence[str]) -> DeterministicFallback:
-    """Read every document with ``strategy=auto``, then extract once from
-    everything that was readable — via the same tool handlers the model uses,
-    so the floor and the loop can never disagree about what a tool does."""
+    """Build the simple path: read every document, then extract once.
+
+    "Deterministic" means plain code decides the steps, not the model.
+    """
 
     async def floor(state: RunState) -> None:
+        """Run the simple path and store the records in "state"."""
         read = tools.get(READ_DOCUMENT)
         readable: list[str] = []
         for position, doc_id in enumerate(document_ids, start=1):
@@ -319,6 +321,7 @@ def deterministic_floor(tools: ToolRegistry, document_ids: Sequence[str]) -> Det
 
 
 def is_difficult(state: RunState, *, document_count: int) -> bool:
+    """Return True if the simple path struggled and the agent loop should try."""
     return bool(state.difficulties) or document_count > MANY_DOCUMENTS or not state.records
 
 
@@ -333,14 +336,7 @@ async def orchestrate(
     user_prompt: str,
     budget: AgentBudget | None = None,
 ) -> OrchestratorResult:
-    """Deterministic path first; the agent loop only when it wasn't enough.
-
-    Most bundles are one email and one readable PDF, and for those the floor
-    already produced the right answer — handing them to a model would buy
-    nothing and cost several round trips. The loop earns its cost on the rest:
-    OCR that fell back or failed, an oversized document, an unusual number of
-    attachments, or an extraction that came back empty.
-    """
+    """Start here. Try the simple path first, and use the agent loop only for hard cases."""
     try:
         await deterministic_floor(tools, document_ids)(state)
     except ToolError as exc:

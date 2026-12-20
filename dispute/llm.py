@@ -1,15 +1,8 @@
-"""Model-gateway configuration: which model to call, and how to ask it for
-structured output.
+"""The single doorway to the AI model (OpenAI or any compatible service).
 
-This is deliberately separate from anything tenant-behavioural. A ``ModelSpec``
-says "call this model id, in this structured-output mode"
-— it says nothing about what to extract or what to do with the result. That
-split is what lets the model gateway (``adapters/models/``), the OCR chain
-(``services/text_extraction/``) and the eval harness (``evals/``) all
-depend on it without depending on each other.
-
-Every model here has ``extra="forbid"``: a typo in a client's YAML must fail at
-boot (or at ``POST /tenants/{slug}/validate``), never silently at 3am.
+Two kinds of call are used:
+- structured(): ask a question and get back data in a fixed shape.
+- converse(): one turn of a chat in which the model may ask to use tools.
 """
 
 from __future__ import annotations
@@ -32,6 +25,7 @@ class _Strict(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+# Which model to call, and its settings.
 class ModelSpec(_Strict):
     id: str  # e.g. "gpt-4o", "gpt-4o-mini"
     temperature: float = 0
@@ -40,41 +34,37 @@ class ModelSpec(_Strict):
 
 
 class ChatProviderError(Exception):
-    """Base class for model-gateway errors."""
+    """Base class for problems with the AI service."""
 
 
 class StructuredOutputError(ChatProviderError):
-    """The model's response could not be parsed into the requested schema.
-
-    Carries the raw text so a caller can log it, show it to an operator, or
-    feed it into a repair pass — this adapter does not decide which.
-    """
+    """The model's answer did not have the required shape."""
 
     def __init__(self, message: str, *, raw_text: str, cause: Exception | None = None) -> None:
+        """Keep the raw answer, so a second attempt can try to repair it."""
         super().__init__(message)
         self.raw_text = raw_text
         self.__cause__ = cause
 
 
 class OutputTruncatedError(StructuredOutputError):
-    """The response stopped at the model's output token limit
-    (``finish_reason == "length"``), so its JSON is cut off. A repair pass
-    cannot fix that; only a smaller input can."""
+    """The answer was cut off because it was too long."""
 
 
 class InputTooLargeError(ChatProviderError):
-    """The request is over the model's context window
-    (``context_length_exceeded``). Only a smaller input can fix that."""
+    """The question was too long for the model."""
 
 
 @dataclass(frozen=True)
 class ImagePart:
+    """A page image sent to the model."""
     mime_type: str
     data: bytes
 
 
 @dataclass(frozen=True)
 class StructuredResult:
+    """The model's answer to a structured() call."""
     data: dict[str, Any]  # parsed JSON, already validated against the schema
     raw_text: str
     model: str  # the model id the gateway actually resolved to
@@ -86,7 +76,7 @@ class StructuredResult:
 
 @dataclass(frozen=True)
 class ToolCall:
-    """One tool the model asked for, on one turn."""
+    """The model asking to use one tool."""
 
     id: str  # the provider's own id; the tool result must echo it back
     name: str
@@ -96,14 +86,7 @@ class ToolCall:
 
 @dataclass(frozen=True)
 class AssistantTurn:
-    """Exactly one assistant reply: either tool calls, or a final message.
-
-    ``raw_message`` is the provider's own message object, kept verbatim so the
-    caller can append it to the transcript unchanged. Reconstructing it would
-    mean re-deriving the ``tool_call_id`` pairing that tool results depend on,
-    and getting that subtly wrong produces a conversation the model silently
-    misreads rather than an error.
-    """
+    """One reply from the model: tool requests, or a final message."""
 
     content: str | None
     tool_calls: tuple[ToolCall, ...]
@@ -118,6 +101,7 @@ class AssistantTurn:
 
 @runtime_checkable
 class ChatProvider(Protocol):
+    """The list of methods any AI service adapter must offer."""
     async def structured(
         self,
         *,
@@ -126,7 +110,9 @@ class ChatProvider(Protocol):
         user_content: str,
         schema: type[BaseModel],
         images: list[ImagePart] = (),  # type: ignore[assignment]
-    ) -> StructuredResult: ...
+    ) -> StructuredResult:
+        """Ask for an answer in a fixed shape."""
+        ...
 
     async def converse(
         self,
@@ -136,13 +122,7 @@ class ChatProvider(Protocol):
         tools: list[dict[str, Any]],
         tool_choice: str = "auto",
     ) -> AssistantTurn:
-        """One turn of a tool-using conversation.
-
-        Deliberately *one* turn: no loop, no tool execution, no retry. Which
-        tools exist, what they do, how many turns are allowed and what to do
-        with a failure are all policy, and policy lives a layer up — the same
-        boundary ``structured`` draws by not owning the repair pass.
-        """
+        """Run one chat turn. It does not loop or run tools by itself."""
         ...
 
 
@@ -152,8 +132,7 @@ class ChatProvider(Protocol):
 
 
 def build_request_kwargs(*, model: ModelSpec, schema: type[BaseModel]) -> dict[str, Any]:
-    """The chat-completion request fields specific to ``model.structured_output``.
-    Merged into the base request by the caller."""
+    """Build the part of the request that tells the model what shape to answer in."""
     if model.structured_output == "json_schema":
         return {
             "response_format": {
@@ -185,8 +164,7 @@ def build_request_kwargs(*, model: ModelSpec, schema: type[BaseModel]) -> dict[s
 
 
 def extract_structured_text(response_message: Any, *, mode: str) -> str:
-    """Pull the raw JSON text out of a chat-completion response message,
-    per the structured-output mode that produced it."""
+    """Pull the JSON text out of the model's reply."""
     if mode == "tool_call":
         tool_calls = getattr(response_message, "tool_calls", None) or []
         if not tool_calls:
@@ -201,9 +179,7 @@ def extract_structured_text(response_message: Any, *, mode: str) -> str:
 
 
 def parse_structured_output(raw_text: str, schema: type[BaseModel]) -> BaseModel:
-    """Parse and validate raw model output against ``schema``. Tolerates a
-    markdown code fence around the JSON, which prompt_json-mode models (and
-    the occasional json_schema-mode one) still sometimes add."""
+    """Check the JSON and turn it into a Python object. Raise an error if it is wrong."""
     text = raw_text.strip()
     if text.startswith("```"):
         text = text.strip("`")
@@ -224,6 +200,7 @@ def parse_structured_output(raw_text: str, schema: type[BaseModel]) -> BaseModel
 
 
 def image_part_to_content(image: ImagePart) -> dict[str, Any]:
+    """Encode an image in the form the API accepts."""
     encoded = base64.b64encode(image.data).decode("ascii")
     return {
         "type": "image_url",
@@ -236,9 +213,10 @@ if TYPE_CHECKING:
 
 
 class OpenAICompatibleChatProvider(ChatProvider):
-    """Talks to any OpenAI-compatible ``/chat/completions`` endpoint."""
+    """The real adapter that calls OpenAI-style APIs."""
 
     def __init__(self, *, base_url: str, api_key: str | None) -> None:
+        """Create the API client."""
         self._client = AsyncOpenAI(
             base_url=base_url,
             api_key=api_key or "unset",  # the SDK requires a non-empty string even when unused
@@ -253,6 +231,7 @@ class OpenAICompatibleChatProvider(ChatProvider):
         schema: type[BaseModel],
         images: list[ImagePart] = (),  # type: ignore[assignment]
     ) -> StructuredResult:
+        """Send one question and return the checked, shaped answer."""
         user_message: dict[str, object]
         if images:
             parts: list[dict[str, object]] = [{"type": "text", "text": user_content}]
@@ -312,6 +291,7 @@ class OpenAICompatibleChatProvider(ChatProvider):
         tools: list[dict[str, Any]],
         tool_choice: str = "auto",
     ) -> AssistantTurn:
+        """Send the chat so far and return the model's next turn."""
         kwargs: dict[str, object] = {
             "model": model.id,
             "temperature": model.temperature,
@@ -351,6 +331,7 @@ class OpenAICompatibleChatProvider(ChatProvider):
 
 
 def build_openai_compatible_provider(settings: Settings) -> OpenAICompatibleChatProvider:
+    """Create a provider from the app settings."""
     return OpenAICompatibleChatProvider(
         base_url=settings.llm_base_url,
         api_key=settings.llm_api_key,

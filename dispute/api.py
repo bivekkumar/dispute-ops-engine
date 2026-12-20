@@ -1,15 +1,12 @@
-"""The HTTP interface, and the one pipeline it drives.
+"""The web API, and the pipeline that connects all the agents.
 
-    fetch mail  →  supervisor agent  ┬→  extraction agent  →  tenant rules  ┐
-                                     └→  draft-reply agent                  ┴→  JSON
+Flow for each email thread:
 
-``POST /run`` persists nothing: each call re-reads the mailbox from scratch,
-so the same message yields the same records every time.
+    fetch mail -> supervisor -> extraction agent -> client rules --+--> JSON result
+                             -> draft-reply agent ----------------+
 
-The scheduled sync (``dispute.sync``) runs the same pipeline through
-``process_for_sync`` and keeps its state in Postgres. It starts with this app
-only when ``SCHEDULER_ENABLED=true``; it is off by default. ``GET /sync/status``
-reports its state from Postgres (read-only, scheduler on or off).
+POST /run does this on demand and saves nothing.
+The scheduled sync (sync.py) does the same and saves results to a database.
 """
 
 from __future__ import annotations
@@ -61,14 +58,16 @@ from dispute.tools import (
 log = logging.getLogger("dispute")
 
 #: One tenant, in code. Swap the class to run a different client's rules.
+# Which client's rules to apply. To serve another client, change this one line.
 WRAPPER = AcmeWrapper()
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-    """Start the scheduled sync in the background when enabled. With
-    ``SCHEDULER_ENABLED`` unset or false nothing starts and no scheduler
-    variable is even read. Enabled but misconfigured stops startup."""
+    """Start the background sync when the server starts, and stop it on shutdown.
+
+    Does nothing unless SCHEDULER_ENABLED=true.
+    """
     if not scheduler_enabled():
         yield
         return
@@ -91,11 +90,13 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(title="Dispute Extraction Engine", lifespan=lifespan)
 
 
+# Optional input of POST /run: how many emails, and how far back.
 class RunRequest(BaseModel):
     limit: int | None = Field(default=None, ge=1, le=100)
     lookback_days: int | None = Field(default=None, ge=1, le=365)
 
 
+# The outcome for one email thread.
 class ConversationResult(BaseModel):
     conversation_id: str
     subject: str | None
@@ -114,6 +115,7 @@ class ConversationResult(BaseModel):
     draft_status: str | None = None
 
 
+# The full reply of POST /run.
 class RunResponse(BaseModel):
     mailbox: str
     conversations_seen: int
@@ -123,6 +125,7 @@ class RunResponse(BaseModel):
 
 
 def _provider(settings: Settings) -> OpenAICompatibleChatProvider:
+    """Create the client that talks to the AI model."""
     return OpenAICompatibleChatProvider(
         base_url=settings.llm_base_url,
         api_key=settings.llm_api_key,
@@ -134,8 +137,7 @@ async def process_conversation(
     settings: Settings,
     mail: OutlookClient | None = None,
 ) -> ConversationResult:
-    """One conversation, end to end (``POST /run``). Never raises: a bad
-    conversation is a failed result, not a failed run."""
+    """Handle one email thread for POST /run."""
     result, _ = await _process(fetched, settings, mail)
     return result
 
@@ -145,8 +147,10 @@ async def process_for_sync(
     settings: Settings,
     mail: OutlookClient | None = None,
 ) -> Processed:
-    """The same pipeline for the scheduled sync, which also needs the kept
-    records in ``dispute_records`` form."""
+    """Handle one email thread for the scheduled sync.
+
+    Same steps as POST /run, but also returns rows ready to save in the database.
+    """
     result, kept = await _process(fetched, settings, mail)
     error_kind = None
     if result.status == "failed":
@@ -168,10 +172,10 @@ async def process_for_sync(
 def unique_documents(
     documents: Iterable[FetchedDocument],
 ) -> tuple[list[FetchedDocument], int]:
-    """The first of each set of byte-identical attachments, in order, and how
-    many copies were skipped. A thread that forwards the same notice
-    five times is OCR'd and extracted once, not five times; nothing in it is
-    lost, because the copies are the same bytes."""
+    """Drop attachments that are exact copies, so each file is read only once.
+
+    Returns the unique files and the number of copies skipped.
+    """
     seen: set[bytes] = set()
     unique: list[FetchedDocument] = []
     copies = 0
@@ -188,20 +192,25 @@ def unique_documents(
 async def _process(
     fetched: FetchedConversation, settings: Settings, mail: OutlookClient | None
 ) -> tuple[ConversationResult, list[KeptRow]]:
-    """Supervisor first, then whichever agents it picked. Extraction runs before
-    the reply, so the draft can refer to what was found."""
+    """The heart of the system: supervisor first, then the agents it picked.
+
+    Extraction runs before the reply, so the reply can refer to what was found.
+    """
     bundle = fetched.bundle
     provider = _provider(settings)
+    # Step 1: ask the supervisor what to do with this thread.
     try:
         decision = await route(provider, settings.model("supervisor"), bundle)
     except Exception as exc:  # noqa: BLE001 - reported as this conversation's result
         log.exception("supervisor failed")
         return _failed(fetched, exc), []
 
+    # Safety check in code: never draft a reply to a machine.
     latest = bundle.messages[-1] if bundle.messages else None
     if decision.reply and (latest is None or is_automated_sender(latest.sender)):
         decision = Route(decision.extract, False, "automated sender", decision.source)
 
+    # Step 2: run extraction, if the supervisor asked for it.
     if decision.extract:
         result, kept = await _extract(fetched, settings, provider)
     else:
@@ -210,6 +219,7 @@ async def _process(
         ), []
     result.routing = asdict(decision)
 
+    # Step 3: draft a reply, if the supervisor asked for one.
     # A failed extraction is retried as a whole, so don't draft for it yet.
     if decision.reply and result.status != "failed":
         await _reply(result, fetched, settings, provider, mail)
@@ -217,6 +227,7 @@ async def _process(
 
 
 def _failed(fetched: FetchedConversation, exc: Exception) -> ConversationResult:
+    """Build a "failed" result that records what went wrong."""
     return ConversationResult(
         conversation_id=fetched.bundle.conversation_id,
         subject=fetched.bundle.subject,
@@ -232,8 +243,10 @@ async def _reply(
     provider: OpenAICompatibleChatProvider,
     mail: OutlookClient | None,
 ) -> None:
-    """Draft the answer into ``result``. A drafting failure never discards
-    extracted records; with nothing else to show, the conversation fails."""
+    """Run the draft-reply agent and add the draft to "result".
+
+    A failed draft never throws away records that were already extracted.
+    """
     bundle = fetched.bundle
     try:
         result.draft_reply = await draft_reply(
@@ -252,6 +265,7 @@ async def _reply(
         return
     result.status = "completed"
 
+    # Optional: also put the draft in Outlook. It is never sent.
     if settings.save_drafts_to_outlook and mail is not None:
         try:
             result.draft_status = await mail.save_reply_draft(
@@ -269,18 +283,21 @@ async def _extract(
     settings: Settings,
     provider: OpenAICompatibleChatProvider,
 ) -> tuple[ConversationResult, list[KeptRow]]:
-    """The extraction agent, then the tenant's rules."""
+    """Run the extraction agent, then apply the client's rules to what it found."""
     bundle = fetched.bundle
     schema = build_extraction_schema(tuple(WRAPPER.extra_fields()), tenant_slug=WRAPPER.slug)
 
     # The bytes are already in memory from the fetch, so `load_bytes` just
     # hands them over — no storage backend in the picture.
     def loader(doc_id: str):
+        """Make a function that returns one attachment's bytes."""
         async def load() -> bytes:
+            """Return the bytes already downloaded from the mailbox."""
             return fetched.documents[doc_id].data
 
         return load
 
+    # Ignore duplicate attachments.
     unique, copies = unique_documents(fetched.documents.values())
     if copies:
         # Counts only. Every copy is still stored by the sync; only reading is once.
@@ -301,6 +318,7 @@ async def _extract(
         for d in unique
     ]
 
+    # The two tools the extraction agent can use: read a document, and extract records.
     tools = ToolRegistry(
         [
             read_document_tool(
@@ -370,6 +388,7 @@ async def _extract(
         subject=bundle.subject,
         received_at=bundle.messages[-1].received_at if bundle.messages else None,
     )
+    # Apply the client rules: keep or drop each record, then rename the fields.
     outcome = apply_wrapper(WRAPPER, result.records, ctx)
     extra_names = [spec.name for spec in WRAPPER.extra_fields()]
     records: list[dict[str, Any]] = []
@@ -399,6 +418,7 @@ async def _extract(
 
 @app.get("/health")
 def health() -> dict[str, Any]:
+    """GET /health: is the app configured? Lists any missing settings."""
     settings = load_settings()
     return {
         "ok": not settings.missing(),
@@ -411,7 +431,7 @@ def health() -> dict[str, Any]:
 
 @app.get("/outlook/ping")
 async def outlook_ping() -> dict[str, Any]:
-    """Prove the Azure credentials and the mailbox work before reading mail."""
+    """GET /outlook/ping: check that we can reach the mailbox, without reading mail."""
     settings = load_settings()
     async with OutlookClient(
         settings.outlook, max_attachment_bytes=settings.max_attachment_bytes
@@ -424,10 +444,7 @@ async def outlook_ping() -> dict[str, Any]:
 
 @app.get("/sync/status")
 async def sync_status_route() -> dict[str, Any]:
-    """The scheduled sync's state, read from Postgres: email counts by status,
-    backlog, lock and last run. Read-only: no mailbox, no OpenAI, no storage,
-    and it works whether or not the scheduler is enabled. Needs only
-    ``DATABASE_URL`` (and ``DB_SSL_*``)."""
+    """GET /sync/status: progress of the scheduled sync, read from the database."""
     database = DatabaseSettings()
     if missing := database.missing():
         raise HTTPException(status_code=503, detail=f"not configured: {', '.join(missing)}")
@@ -469,6 +486,7 @@ async def sync_status_route() -> dict[str, Any]:
 
 @app.post("/run", response_model=RunResponse)
 async def run(request: RunRequest | None = None) -> RunResponse:
+    """POST /run: fetch recent mail, process every thread and return the results."""
     settings = load_settings()
     if missing := settings.missing():
         raise HTTPException(status_code=400, detail=f"missing settings: {', '.join(missing)}")

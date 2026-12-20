@@ -1,10 +1,4 @@
-"""The async database engine for the scheduled sync.
-
-Same variables and SSL modes as ``migrations/env.py``: ``DATABASE_URL``
-(``postgresql+asyncpg://...``), ``DB_SSL_MODE`` (``disable`` locally,
-``require`` or ``verify-full`` on managed Postgres) and ``DB_SSL_ROOT_CERT`` (the managed Postgres CA
-bundle for ``verify-full``). The manual ``POST /run`` never creates an engine.
-"""
+"""Database connection for the scheduled sync."""
 
 from __future__ import annotations
 
@@ -16,6 +10,7 @@ from dispute.config import DatabaseSettings
 
 
 def ssl_arg(settings: DatabaseSettings) -> ssl.SSLContext | bool:
+    """Turn DB_SSL_MODE into the encryption setting the database driver expects."""
     mode = settings.ssl_mode
     if mode == "disable":
         return False
@@ -31,6 +26,7 @@ def ssl_arg(settings: DatabaseSettings) -> ssl.SSLContext | bool:
 
 
 def make_engine(settings: DatabaseSettings) -> AsyncEngine:
+    """Create the database connection pool."""
     if missing := settings.missing():
         raise RuntimeError(f"database is not configured: missing {', '.join(missing)}")
     return create_async_engine(

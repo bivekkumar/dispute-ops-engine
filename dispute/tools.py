@@ -1,20 +1,7 @@
-"""Tool definitions the orchestrator hands to the model, and the error
-taxonomy that decides what the model is allowed to see.
+"""The tools the extraction agent can use:
 
-The taxonomy is the important part. A tool failure can mean three very
-different things, and collapsing them produces either a model that can't
-recover from its own typo or a run that burns its budget retrying something
-that will never work:
-
-* :class:`ToolInputError` — the model asked for something that doesn't exist
-  (an unknown ``doc_id``, an unsupported strategy). It goes back to the model
-  as a tool result so it can correct itself. This is a normal part of a run.
-* :class:`ToolTransientError` — storage hiccup, gateway 5xx. Retried inside the
-  tool; the model only hears about it once retries are exhausted, because the
-  model can't do anything useful about a network blip.
-* :class:`ToolFatalError` — the tenant has no extract model configured. No
-  amount of model cleverness fixes that, so it propagates out of the loop and
-  fails the conversation.
+- read_document: get the text of an attachment (with OCR if it is a scan).
+- extract_dispute_records: turn the text into records.
 """
 
 from __future__ import annotations
@@ -65,24 +52,23 @@ TRANSIENT_RETRY_ATTEMPTS = 3
 
 
 class ToolError(Exception):
-    """Base for anything a tool raises deliberately."""
+    """Base class for errors raised by tools."""
 
 
 class ToolInputError(ToolError):
-    """The model's arguments were wrong in a way it can fix. Shown to the model."""
+    """The model gave bad arguments. It is told, so it can correct itself."""
 
 
 class ToolTransientError(ToolError):
-    """A dependency failed in a way that might succeed on retry."""
+    """A temporary failure that may work if tried again."""
 
 
 class ToolFatalError(ToolError):
-    """The run cannot proceed. Propagates out of the agent loop."""
+    """A serious failure that stops the run."""
 
 
 async def retry_transient[T](fn: Callable[[], Awaitable[T]]) -> T:
-    """Run ``fn``, retrying it while it raises :class:`ToolTransientError`.
-    The model only hears about a transient failure once retries are exhausted."""
+    """Run a function, retrying up to 3 times on temporary failures."""
     async for attempt in AsyncRetrying(
         stop=stop_after_attempt(TRANSIENT_RETRY_ATTEMPTS),
         wait=wait_exponential(multiplier=0.2, max=2),
@@ -96,12 +82,14 @@ async def retry_transient[T](fn: Callable[[], Awaitable[T]]) -> T:
 
 @dataclass(frozen=True)
 class ToolSpec:
+    """Definition of one tool: name, description, inputs and the code behind it."""
     name: str
     description: str
     params: type[BaseModel]
     handler: Callable[..., Awaitable[dict[str, Any]]]
 
     def to_openai_tool(self) -> dict[str, Any]:
+        """Describe the tool in the format the model API expects."""
         return {
             "type": "function",
             "function": {
@@ -112,12 +100,7 @@ class ToolSpec:
         }
 
     def parse_arguments(self, raw: str) -> BaseModel:
-        """Validate the model's JSON against this tool's schema.
-
-        Both failure modes raise :class:`ToolInputError` rather than escaping,
-        because both are things the model can correct on its next turn given
-        the message — which is exactly what the loop feeds back to it.
-        """
+        """Check the arguments the model supplied."""
         try:
             payload = json.loads(raw or "{}")
         except json.JSONDecodeError as exc:
@@ -129,10 +112,13 @@ class ToolSpec:
 
 
 class ToolRegistry:
+    """The set of tools available in one run."""
     def __init__(self, specs: list[ToolSpec]) -> None:
+        """Store the tools by name."""
         self._specs = {spec.name: spec for spec in specs}
 
     def get(self, name: str) -> ToolSpec:
+        """Find a tool by name."""
         try:
             return self._specs[name]
         except KeyError:
@@ -141,9 +127,11 @@ class ToolRegistry:
             ) from None
 
     def to_openai_tools(self, *, exclude: frozenset[str] = frozenset()) -> list[dict[str, Any]]:
+        """Describe all allowed tools for the model."""
         return [spec.to_openai_tool() for name, spec in self._specs.items() if name not in exclude]
 
     def names(self) -> tuple[str, ...]:
+        """The names of all tools."""
         return tuple(self._specs)
 
 
@@ -151,7 +139,7 @@ PREVIEW_CHARS = 2000
 
 
 def page_ranges(pages: Sequence[int]) -> str:
-    """``[1, 2, 3, 7, 8]`` → ``"1-3, 7-8"``."""
+    """Show page numbers compactly, such as "1-3, 7-8"."""
     out: list[str] = []
     for page in sorted(set(pages)):
         if out and int(out[-1].rsplit("-", 1)[-1]) == page - 1:
@@ -163,6 +151,7 @@ def page_ranges(pages: Sequence[int]) -> str:
 
 @dataclass
 class DocumentText:
+    """The text read from one document."""
     doc_id: str
     file_name: str | None
     mime_type: str
@@ -178,15 +167,13 @@ class DocumentText:
 
     @property
     def pages_left_out(self) -> int:
+        """How many pages have not been read."""
         if self.page_count is None or self.pages_read is None:
             return 0
         return self.page_count - len(set(self.pages_read))
 
     def preview(self, limit: int = PREVIEW_CHARS) -> dict[str, Any]:
-        """What the model sees: enough to judge extraction quality, not the
-        whole document. A model reading this can tell ligature-mangled OCR
-        noise from clean text, which is the judgement the fixed 10-character
-        threshold in the OCR chain cannot make."""
+        """A short summary shown to the model, instead of the whole document."""
         body = self.text[:limit]
         return {
             "doc_id": self.doc_id,
@@ -205,7 +192,7 @@ class DocumentText:
 
 @dataclass
 class RunState:
-    """Everything one conversation's run accumulates."""
+    """The working memory of one run: texts read, records found and counters."""
 
     documents: dict[str, DocumentText] = field(default_factory=dict)
     #: Every read kept per document, so reading pages 41-80 adds to pages
@@ -229,22 +216,21 @@ class RunState:
     difficulties: set[str] = field(default_factory=set)
 
     def note_tool_call(self, name: str) -> None:
+        """Count a tool call."""
         self.tool_calls_made += 1
         self.calls_per_tool[name] = self.calls_per_tool.get(name, 0) + 1
 
     def add_cost(self, amount: float | None) -> None:
+        """Add to the running cost."""
         if amount:
             self.cost_usd += amount
 
     def text_for(self, doc_ids: list[str]) -> list[DocumentText]:
+        """Return the texts of the chosen documents."""
         return [self.documents[d] for d in doc_ids if d in self.documents]
 
     def store_document(self, text: DocumentText) -> DocumentText:
-        """Add one read of a document and return the merged text.
-
-        A read replaces earlier reads whose pages it covers (a re-read of
-        garbled pages with a better strategy); other earlier reads are kept
-        and joined in page order. A read with unknown pages replaces all."""
+        """Save a read of a document, merging it with pages read earlier."""
         parts = self.document_parts.setdefault(text.doc_id, [])
         if text.pages_read is None:
             parts.clear()
@@ -282,6 +268,7 @@ READ_DOCUMENT = "read_document"
 LARGE_DOCUMENT_CHARS = 60_000
 
 
+# Inputs of the read_document tool.
 class ReadDocumentArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -297,9 +284,7 @@ class ReadDocumentArgs(BaseModel):
 
 @dataclass(frozen=True)
 class ConversationDocument:
-    """One document the orchestrator may read. ``load_bytes`` is ``None``
-    when there is nothing stored to re-OCR (an eval fixture with only
-    pre-extracted text, say) — then only its existing text is readable."""
+    """A document the agent may read."""
 
     doc_id: str
     file_name: str | None
@@ -311,6 +296,7 @@ class ConversationDocument:
 
 @dataclass(frozen=True)
 class OcrSettings:
+    """How scanned pages should be read."""
     chain: Sequence[str]
     vision_model: ModelSpec | None
     provider: ChatProvider
@@ -320,6 +306,7 @@ class OcrSettings:
 
 
 def _window(args: ReadDocumentArgs) -> PageWindow:
+    """Turn first_page and last_page into a page range."""
     try:
         return PageWindow(first=args.first_page or 1, last=args.last_page)
     except ValueError as exc:
@@ -327,7 +314,9 @@ def _window(args: ReadDocumentArgs) -> PageWindow:
 
 
 def read_document_tool(documents: Mapping[str, ConversationDocument], ocr: OcrSettings) -> ToolSpec:
+    """Build the read_document tool."""
     async def handler(args: ReadDocumentArgs, state: RunState) -> dict[str, Any]:
+        """Run when the model asks to read a document."""
         doc = documents.get(args.doc_id)
         if doc is None:
             raise ToolInputError(
@@ -371,6 +360,7 @@ def read_document_tool(documents: Mapping[str, ConversationDocument], ocr: OcrSe
     async def _read(
         doc: ConversationDocument, strategy: str, window: PageWindow, state: RunState
     ) -> DocumentText:
+        """Download the file and read its text."""
         if doc.load_bytes is None:
             raise ToolInputError(
                 f"document {doc.doc_id!r} has no stored file to re-read; only its "
@@ -379,6 +369,7 @@ def read_document_tool(documents: Mapping[str, ConversationDocument], ocr: OcrSe
         load = doc.load_bytes
 
         async def fetch() -> bytes:
+            """Get the file's bytes."""
             try:
                 return await load()
             except Exception as exc:
@@ -395,7 +386,7 @@ def read_document_tool(documents: Mapping[str, ConversationDocument], ocr: OcrSe
         )
 
         async def ocr_once() -> tuple[OcrResult, bool]:
-            """The read, and whether it fell back from the chain's first strategy."""
+            """Make one attempt at reading the text."""
             try:
                 if strategy == "auto":
                     chain = build_ocr_chain(
@@ -486,6 +477,7 @@ _TRANSIENT_GATEWAY_ERRORS: tuple[type[Exception], ...] = (
 )
 
 
+# Inputs of the extraction tool.
 class ExtractRecordsArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -506,7 +498,9 @@ def extract_records_tool(
     system_prompt: str,
     chunking: ChunkSettings | None = None,
 ) -> ToolSpec:
+    """Build the extract_dispute_records tool."""
     async def handler(args: ExtractRecordsArgs, state: RunState) -> dict[str, Any]:
+        """Run when the model asks to extract records."""
         unread = [d for d in args.document_ids if d not in state.documents]
         if unread:
             raise ToolInputError(
@@ -518,9 +512,10 @@ def extract_records_tool(
         ]
 
         async def extract_one(user_content: str) -> ExtractionResult:
-            """One request, with gateway hiccups retried (per part when split)."""
+            """Send one extraction request, with retries."""
 
             async def call() -> ExtractionResult:
+                """The request itself."""
                 try:
                     return await extract_records(
                         provider,
@@ -561,6 +556,7 @@ def extract_records_tool(
 
 
 def summarize(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """Tell the model how many records were found, without showing their values."""
     return {
         "record_count": len(records),
         "records": [

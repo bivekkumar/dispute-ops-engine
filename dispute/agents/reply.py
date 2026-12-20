@@ -1,7 +1,7 @@
-"""The draft-reply agent: writes an answer for a human to review.
+"""The draft-reply agent: writes a suggested answer for a person to check.
 
-It never sends mail. The draft is returned with the result and, when
-``SAVE_DRAFTS_TO_OUTLOOK`` is on, saved to the mailbox's Drafts folder.
+It never sends email. The draft is returned in the result and, if
+SAVE_DRAFTS_TO_OUTLOOK is on, also saved in the Outlook Drafts folder.
 """
 
 from __future__ import annotations
@@ -17,8 +17,10 @@ from dispute.agents.supervisor import render_conversation
 from dispute.llm import ChatProvider, ModelSpec
 from dispute.models import ConversationBundle
 
+# Matches addresses such as no-reply@ or mailer-daemon@: nobody reads replies sent there.
 _AUTOMATED_SENDER = re.compile(r"^(no[-._]?reply|do[-._]?not[-._]?reply|mailer-daemon|postmaster)\b")
 
+# The rules the model follows while writing. {company} and {signature} are filled in per client.
 REPLY_SYSTEM_PROMPT = """\
 You draft email replies for the dispute resolution team of {company}. A person \
 reviews every draft before it is sent.
@@ -36,6 +38,7 @@ example [confirm hold status].
 {signature}"""
 
 
+# The exact answer shape the model must return: just the email body.
 class _Reply(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -43,6 +46,7 @@ class _Reply(BaseModel):
 
 
 def is_automated_sender(address: str) -> bool:
+    """Return True if the address belongs to a machine (no-reply, postmaster and so on)."""
     return bool(_AUTOMATED_SENDER.match(address.strip().lower()))
 
 
@@ -55,7 +59,12 @@ async def draft_reply(
     signature: str,
     records: Sequence[Mapping[str, Any]] = (),
 ) -> str:
-    """The reply body. ``records`` are the kept records from extraction, if it ran."""
+    """Write the reply text for an email thread.
+
+    If the extraction agent found records, they are shown to the model too,
+    so the reply can mention the right case. Returns the body text only.
+    """
+    # Start with the email thread, then add the extracted records (if any).
     content = render_conversation(bundle)
     if records:
         content += "\n\nExtracted dispute records:\n" + json.dumps(list(records), default=str)

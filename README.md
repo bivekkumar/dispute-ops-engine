@@ -18,6 +18,21 @@ flowchart LR
     R --> D[Draft for human review<br/>never sent]
 ```
 
+## In plain words
+
+1. An email arrives in the dispute mailbox.
+2. The **supervisor** reads it and decides what is needed.
+3. If it reports a dispute, the **extraction agent** pulls out the details (amount, transaction number, account and so on).
+4. Ordinary code, not AI, checks those details against the client's rules.
+5. If someone is waiting for an answer, the **reply agent** writes a draft. A person reviews and sends it.
+
+**Diagrams:** [how data flows through the whole system](docs/WORKFLOW.md) ·
+[one diagram for every Python file](docs/diagrams/README.md)
+
+**Reading the code?** Start in this order: [api.py](dispute/api.py) →
+[supervisor.py](dispute/agents/supervisor.py) → [extraction.py](dispute/agents/extraction.py) →
+[tenant.py](dispute/tenant.py) → [reply.py](dispute/agents/reply.py).
+
 ## Agents
 
 | Agent | Decides | Does not | Default model |

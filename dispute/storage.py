@@ -1,28 +1,7 @@
-"""Object storage (S3 API: MinIO locally, the organisation's S3 in production)
-for result JSON and PDF attachments, and the ``dispute.stored_files`` rows that
-record them.
+"""Saves PDFs and result files to S3 (or MinIO locally).
 
-Used by the scheduled sync only; the manual ``POST /run`` never stores
-anything.
-
-Object keys never contain personal data. They are built only from the tenant
-slug, a date, our own UUIDs and the file's SHA-256, and every key is checked
-against a strict pattern before use, so a file name, subject, UTR or account
-number cannot end up in a key by accident. File names live inside the result
-JSON object (which is private and encrypted at rest in production), never in
-keys, object metadata or the database.
-
-Layout (``<p>`` is the optional ``S3_PREFIX``)::
-
-    <p><tenant>/results/YYYY/MM/DD/<result_id>.json
-    <p><tenant>/attachments/YYYY/MM/DD/<email_id>/<sha256>.pdf   (date = email received)
-
-Write order: the object first, then its ``stored_files`` row, in the caller's
-transaction (the one that marks the email done). If that transaction rolls
-back, the object stays as an orphan; an attachment's key is deterministic, so
-the retry overwrites it with the same bytes, and orphaned result JSON is left
-for a later cleanup sweep. A row therefore always points at an object that was
-written.
+File paths are built from IDs and dates only, so names and account numbers never
+appear in them.
 """
 
 from __future__ import annotations
@@ -58,28 +37,35 @@ _EXTENSIONS = {"application/pdf": "pdf", "application/json": "json"}
 
 
 class StorageError(RuntimeError):
-    """The object store refused or could not be reached. The message names the
-    operation and key only, never file content. ``code`` is the S3 error code
-    (``NoSuchKey``, ``AccessDenied``...) or the client exception name."""
+    """The file store refused a request or could not be reached."""
 
     def __init__(self, message: str, code: str = "") -> None:
+        """Keep the error code."""
         super().__init__(message)
         self.code = code
 
 
 @dataclass(frozen=True)
 class PutResult:
+    """Details of a saved file."""
     key: str
     size_bytes: int
     sha256: str  # hex
 
 
 class ObjectStore(Protocol):
+    """What any file store must offer."""
     bucket: str
 
-    async def put(self, key: str, data: bytes, content_type: str) -> PutResult: ...
-    async def get(self, key: str) -> bytes: ...
-    async def delete(self, key: str) -> None: ...
+    async def put(self, key: str, data: bytes, content_type: str) -> PutResult:
+        """Save a file."""
+        ...
+    async def get(self, key: str) -> bytes:
+        """Read a file."""
+        ...
+    async def delete(self, key: str) -> None:
+        """Delete a file."""
+        ...
 
 
 # --------------------------------------------------------------------------
@@ -88,17 +74,19 @@ class ObjectStore(Protocol):
 
 
 def sha256_hex(data: bytes) -> str:
+    """A fingerprint of file contents."""
     return hashlib.sha256(data).hexdigest()
 
 
 def check_key(key: str) -> str:
-    """Raise unless ``key`` is a safe key (see ``_KEY_RE``, no ``..``)."""
+    """Reject unsafe file paths."""
     if not _KEY_RE.fullmatch(key) or ".." in key or "//" in key or key.endswith("/"):
         raise ValueError(f"unsafe object key {key!r}")
     return key
 
 
 def normalize_prefix(prefix: str) -> str:
+    """Tidy the optional folder prefix."""
     prefix = prefix.strip()
     if prefix and not prefix.endswith("/"):
         prefix += "/"
@@ -110,16 +98,19 @@ def normalize_prefix(prefix: str) -> str:
 
 
 def _slug(tenant_slug: str) -> str:
+    """Check that the client name is safe to use in a path."""
     if not _SLUG_RE.fullmatch(tenant_slug):
         raise ValueError(f"tenant slug {tenant_slug!r} is not a safe key part")
     return tenant_slug
 
 
 def _day(when: datetime) -> str:
+    """Format a date as year/month/day folders."""
     return when.astimezone(UTC).strftime("%Y/%m/%d")
 
 
 def result_key(prefix: str, tenant_slug: str, result_id: UUID, created_at: datetime) -> str:
+    """Build the path of a result file."""
     return check_key(
         f"{normalize_prefix(prefix)}{_slug(tenant_slug)}/results/{_day(created_at)}/{result_id}.json"
     )
@@ -133,8 +124,7 @@ def attachment_key(
     sha256: str,
     content_type: str,
 ) -> str:
-    """``owner_id`` is the email's ``emails.id`` (or the result id when the
-    message is not tracked). Deterministic, so a retry reuses the same key."""
+    """Build the path of an attachment."""
     if not re.fullmatch(r"[0-9a-f]{64}", sha256):
         raise ValueError("sha256 must be 64 lowercase hex characters")
     ext = _EXTENSIONS.get(content_type, "bin")
@@ -150,10 +140,10 @@ def attachment_key(
 
 
 class S3ObjectStore:
-    """boto3 behind ``asyncio.to_thread``: boto3 is synchronous, and a client
-    is safe to share between threads once created."""
+    """The S3 implementation."""
 
     def __init__(self, settings: StorageSettings, *, client: Any | None = None) -> None:
+        """Check settings and create the client."""
         if missing := settings.missing():
             raise StorageError(f"storage is not configured: missing {', '.join(missing)}")
         self.bucket = settings.bucket
@@ -164,6 +154,7 @@ class S3ObjectStore:
 
     @staticmethod
     def _make_client(s: StorageSettings) -> Any:
+        """Create the boto3 client."""
         import boto3
         from botocore.config import Config
 
@@ -185,6 +176,7 @@ class S3ObjectStore:
         return boto3.client("s3", **kwargs)
 
     async def _call(self, operation: str, key: str | None, **params: Any) -> Any:
+        """Run one S3 operation and translate errors."""
         from botocore.exceptions import BotoCoreError, ClientError
 
         try:
@@ -197,10 +189,7 @@ class S3ObjectStore:
             raise StorageError(f"{operation} {key or self.bucket} failed: {name}", name) from exc
 
     async def ensure_bucket(self, *, create: bool = False) -> bool:
-        """True if the bucket exists. ``create=True`` is for local MinIO only;
-        production buckets are provisioned (and their policy set) by the
-        organisation, never by this app. Returns False only when the bucket is
-        missing and ``create`` is False."""
+        """Check that the bucket exists."""
         try:
             await self._call("head_bucket", None, Bucket=self.bucket)
             return True
@@ -214,6 +203,7 @@ class S3ObjectStore:
         return True
 
     async def put(self, key: str, data: bytes, content_type: str) -> PutResult:
+        """Upload a file with a checksum and optional encryption."""
         check_key(key)
         digest = hashlib.sha256(data).digest()
         params: dict[str, Any] = {
@@ -232,15 +222,18 @@ class S3ObjectStore:
         return PutResult(key=key, size_bytes=len(data), sha256=digest.hex())
 
     async def get(self, key: str) -> bytes:
+        """Download a file."""
         check_key(key)
         response = await self._call("get_object", key, Bucket=self.bucket, Key=key)
         return await asyncio.to_thread(response["Body"].read)
 
     async def head(self, key: str) -> dict[str, Any]:
+        """Get a file's details without downloading it."""
         check_key(key)
         return dict(await self._call("head_object", key, Bucket=self.bucket, Key=key))
 
     async def delete(self, key: str) -> None:
+        """Delete a file."""
         check_key(key)
         await self._call("delete_object", key, Bucket=self.bucket, Key=key)
 
@@ -260,10 +253,7 @@ async def record_stored_file(
     result_id: UUID | None = None,
     email_id: UUID | None = None,
 ) -> UUID:
-    """Insert the row, or revive and refresh an existing one for the same
-    object (a retry, or a key the retention sweep had marked deleted).
-    Reviving restarts the retention clock (``created_at``), otherwise the next
-    sweep would delete the object it just re-stored."""
+    """Note a saved file in the database."""
     stmt = pg_insert(stored_files).values(
         kind=kind,
         result_id=result_id,
@@ -288,6 +278,7 @@ async def record_stored_file(
 
 
 async def _live_file_id(conn: AsyncConnection, bucket: str, key: str) -> UUID | None:
+    """Find an already saved file that has not been deleted."""
     return (
         await conn.execute(
             sa.select(stored_files.c.id).where(
@@ -306,6 +297,7 @@ async def _live_file_id(conn: AsyncConnection, bucket: str, key: str) -> UUID | 
 
 @dataclass(frozen=True)
 class SavedFile:
+    """One file saved for a thread."""
     id: UUID
     kind: str  # result_json | attachment
     object_key: str
@@ -315,6 +307,7 @@ class SavedFile:
 
 
 def _json_default(value: Any) -> Any:
+    """Tell JSON how to write dates and IDs."""
     if isinstance(value, (datetime, date)):
         return value.isoformat()
     if isinstance(value, (UUID, Decimal)):
@@ -323,6 +316,7 @@ def _json_default(value: Any) -> Any:
 
 
 def dump_json(document: Mapping[str, Any]) -> bytes:
+    """Convert data to JSON bytes."""
     return json.dumps(
         document, ensure_ascii=False, sort_keys=True, indent=2, default=_json_default
     ).encode("utf-8")
@@ -340,14 +334,7 @@ async def save_conversation_files(
     store_attachments: bool = True,
     now: datetime | None = None,
 ) -> list[SavedFile]:
-    """Store a processed conversation's PDFs (optional) and its result JSON,
-    and record each in ``stored_files`` using ``conn`` (the caller's
-    transaction).
-
-    ``result`` is the conversation's result as plain data (the ``/run``
-    per-conversation shape: records, dropped, statuses). ``email_ids`` maps a
-    Graph message id to its ``emails.id``.
-    """
+    """Save a thread's PDFs and result file, and record them."""
     prefix = getattr(store, "prefix", "")
     created_at = now or datetime.now(UTC)
     received = {m.message_id: m.received_at for m in fetched.bundle.messages}

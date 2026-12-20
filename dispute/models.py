@@ -1,11 +1,4 @@
-"""The source-agnostic contract.
-
-Every source adapter (Microsoft Graph, IMAP, WhatsApp Cloud)
-normalizes into exactly these three shapes. Nothing downstream — text
-extraction, the orchestrator, tenant wrappers — knows what a mailbox
-is, or what a WhatsApp conversation is. They take a ``ConversationBundle`` and
-nothing else.
-"""
+"""The data shapes: what an email thread looks like, and what a dispute record holds."""
 
 from __future__ import annotations
 
@@ -20,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, create_model
 Channel = Literal["email", "whatsapp"]
 
 
+# One attached file.
 class SourceDocument(BaseModel):
     """One file attached to a message.
 
@@ -39,6 +33,7 @@ class SourceDocument(BaseModel):
     ocr_strategy: str | None = None  # which OCR strategy produced extracted_text
 
 
+# One email.
 class SourceMessage(BaseModel):
     """One message in a conversation (an email, or a WhatsApp turn)."""
 
@@ -51,6 +46,7 @@ class SourceMessage(BaseModel):
     documents: list[SourceDocument] = Field(default_factory=list)
 
 
+# One whole email thread. This is what the agents receive.
 class ConversationBundle(BaseModel):
     """The unit of work handed to the orchestrator: one conversation."""
 
@@ -62,6 +58,7 @@ class ConversationBundle(BaseModel):
     messages: list[SourceMessage] = Field(default_factory=list)
 
 
+# One value as written in the document ("raw") and as understood ("value").
 class Extracted[T](BaseModel):
     """One value the model found, as written and as parsed.
 
@@ -81,6 +78,7 @@ class Extracted[T](BaseModel):
     value: T | None
 
 
+# The fields the AI fills for every dispute.
 class StandardDisputeRecord(BaseModel):
     """One dispute, as extracted. Every field is nullable and nothing here is
     enforced — required-ness, formats and filtering are the tenant layer's job.
@@ -131,8 +129,7 @@ class StandardDisputeRecord(BaseModel):
     ifsc_code: str | None
 
     def to_storage_dict(self) -> dict[str, Any]:
-        """Flatten to the shape everything downstream uses: each typed field
-        becomes ``<name>`` (the parsed value) plus ``<name>_raw`` (the span)."""
+        """Flatten the record: each two-part value becomes "name" and "name_raw"."""
         out: dict[str, Any] = {}
         for name, value in self:
             if isinstance(value, Extracted):
@@ -216,24 +213,19 @@ _TYPE_MAP: dict[FieldType, type] = {
 
 
 class ExtractionSchemaError(ValueError):
-    """A tenant's extra fields can't be turned into an extraction schema.
-    Always names the tenant and the offending field."""
+    """A client's extra field is set up wrongly."""
 
 
 @dataclass(frozen=True)
 class FieldSpec:
-    """One extra field a tenant wants extracted alongside the standard record.
-
-    Deliberately not a Pydantic model with a rule vocabulary attached: this
-    says *what to extract*, nothing about how to clean or check it. That is the
-    wrapper's own Python.
-    """
+    """Description of one extra field a client wants."""
 
     name: str
     type: FieldType = "string"
     description: str = ""
 
     def __post_init__(self) -> None:
+        """Reject a bad field name or type immediately."""
         if not self.name.isidentifier():
             raise ExtractionSchemaError(f"extra field name {self.name!r} is not a valid identifier")
         if self.type not in _TYPE_MAP:
@@ -245,6 +237,7 @@ class FieldSpec:
 
 @dataclass(frozen=True)
 class ExtractionSchema:
+    """The complete form the AI must fill for one client."""
     tenant_slug: str
     record_model: type[BaseModel]  # one dispute, standard fields + this tenant's extras
     envelope_model: type[BaseModel]  # {"disputes": [record_model, ...]}
@@ -253,23 +246,20 @@ class ExtractionSchema:
 
     @property
     def field_names(self) -> tuple[str, ...]:
-        """Every flat field name a record carries after `to_storage_dict`."""
+        """All field names a record can have."""
         return (*sorted(STANDARD_FIELD_NAMES), *self.extra_field_names)
 
 
 def build_extraction_schema(
     extra_fields: tuple[FieldSpec, ...], *, tenant_slug: str
 ) -> ExtractionSchema:
-    """Standard record + ``extra_fields`` as one model, plus its envelope.
-
-    ``extra_fields`` is a tuple so this is hashable and therefore cacheable —
-    model classes are expensive to build and immutable once built.
-    """
+    """Combine the standard fields with the client's extra fields."""
     return _build_cached(extra_fields, tenant_slug)
 
 
 @lru_cache(maxsize=64)
 def _build_cached(extra_fields: tuple[FieldSpec, ...], tenant_slug: str) -> ExtractionSchema:
+    """Build the form once and reuse it, because building it is slow."""
     seen: set[str] = set()
     for spec in extra_fields:
         if spec.name in STANDARD_FIELD_NAMES:
@@ -312,7 +302,7 @@ def _build_cached(extra_fields: tuple[FieldSpec, ...], tenant_slug: str) -> Extr
 
 
 def render_field_docs(extra_fields: tuple[FieldSpec, ...]) -> str:
-    """Every field the model must fill, and what it means, as prompt text."""
+    """Write the list of fields and their meanings, to put in the AI prompt."""
     lines = ["Fields to extract for each dispute:"]
     lines += [f"- {name}: {doc}" for name, doc in STANDARD_FIELD_DOCS.items()]
     if extra_fields:
@@ -325,4 +315,5 @@ def render_field_docs(extra_fields: tuple[FieldSpec, ...]) -> str:
 
 
 def _pascal(slug: str) -> str:
+    """Convert "acme" to "Acme", for naming."""
     return "".join(part.capitalize() for part in slug.replace("-", "_").split("_")) or "Tenant"

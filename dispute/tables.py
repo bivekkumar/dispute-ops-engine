@@ -1,22 +1,7 @@
-"""Tracking tables for the scheduled sync, in the ``dispute`` schema.
+"""Database table definitions (schema "dispute").
 
-These describe what the database should look like; Alembic migrations in
-``migrations/versions/`` are what actually create it. ``alembic check`` compares
-the two, so a change here without a matching revision is caught.
-
-What is stored, and what is not:
-
-* Emails are tracked by ID, time and status only. No subject, sender, body or
-  file names: those are customer and police data and stay in the mailbox, or in
-  object storage (``stored_files``) under keys that contain no personal data.
-* Kept dispute records go to ``dispute_records``. That table is the deliberate
-  exception to "no personal data": it holds
-  the dispute itself (police officer, complainant address, accounts).
-* Nothing outside the ``dispute`` schema is described here or written.
-
-Statuses are ``text`` with a CHECK constraint rather than Postgres enums, so a
-new value is a one-line constraint change instead of an ``ALTER TYPE``.
-All times are ``timestamptz`` (UTC).
+The tables are actually created by the files in migrations/. Email tables hold only
+IDs, times and statuses. Only dispute_records holds dispute details.
 """
 
 from __future__ import annotations
@@ -50,23 +35,28 @@ FILE_KINDS = ("result_json", "attachment")
 
 
 def _in(column: str, values: tuple[str, ...]) -> str:
+    """Build a rule that limits a column to certain values."""
     return f"{column} in ({', '.join(repr(v) for v in values)})"
 
 
 def _id() -> sa.Column:
+    """A standard ID column."""
     return sa.Column("id", UUID(as_uuid=True), primary_key=True, server_default=sa.text("gen_random_uuid()"))
 
 
 def _now(name: str) -> sa.Column:
+    """A time column filled in automatically."""
     return sa.Column(name, sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now())
 
 
 def _ts(name: str) -> sa.Column:
+    """An optional time column."""
     return sa.Column(name, sa.DateTime(timezone=True), nullable=True)
 
 
 # One row per mailbox folder the scheduler reads. Seeded by the app from
 # settings (the address differs per environment), not by a migration.
+# Tables follow. In order: mailbox, lock and bookmark, runs, emails, attempts, results, files, records.
 mail_sources = sa.Table(
     "mail_sources",
     metadata,
