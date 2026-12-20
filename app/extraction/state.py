@@ -1,4 +1,4 @@
-"""The extraction agent's notebook: what travels through its graph.
+"""What travels through the extraction graph.
 
 Every node reads what it needs and returns only what it adds.
 """
@@ -8,8 +8,6 @@ from __future__ import annotations
 import operator
 from typing import Annotated, Any
 
-from langchain_core.messages import AnyMessage
-from langgraph.graph.message import add_messages
 from typing_extensions import TypedDict  # the same kind LangChain uses, so states can be combined
 
 from app.shared.outlook import FetchedConversation, FetchedDocument
@@ -42,6 +40,5 @@ class ExtractionState(ExtractionResult, total=False):
     files: list[FetchedDocument]
     texts: Annotated[dict[int, str], operator.or_]  # newer text replaces older
     records: Annotated[list[dict[str, Any]], add_or_clear]  # parts add up
-    messages: Annotated[list[AnyMessage], add_messages]  # the agent's chat
-    turns: int
-    reread: Annotated[bool, operator.or_]  # did the agent get better text?
+    retried: bool  # has the vision fallback run?
+    improved: bool  # did it give new text?

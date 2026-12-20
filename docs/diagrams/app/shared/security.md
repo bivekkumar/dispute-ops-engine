@@ -6,7 +6,7 @@ Source: [app/shared/security.py](../../../../app/shared/security.py)
 
 ```mermaid
 flowchart TD
-    IN["llm.ask() and llm.ask_with_tools()"] --> IMG["check_image()<br/>type and size"]
+    IN["llm.ask() and llm.gate_middleware()"] --> IMG["check_image()<br/>type and size"]
     IN --> CL["Gate.clean()<br/>length limit, hidden characters"]
     CL --> INJ["looks_like_injection()"]
     INJ --> SEC["_remove_secrets()<br/>_passes_luhn() for cards"]

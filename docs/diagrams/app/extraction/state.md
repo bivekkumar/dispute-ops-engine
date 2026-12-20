@@ -1,6 +1,6 @@
 # `app/extraction/state.py`
 
-The extraction agent's notebook.
+What travels through the extraction graph.
 
 Source: [app/extraction/state.py](../../../../app/extraction/state.py)
 
@@ -10,7 +10,6 @@ flowchart LR
     S --> F["files"]
     S --> X["texts<br/>merged: newer replaces older"]
     S --> R["records<br/>add_or_clear()"]
-    S --> M["messages<br/>add_messages"]
-    S --> C["turns, reread"]
+    S --> C["retried, improved<br/>the vision fallback"]
     S --> O["ExtractionResult<br/>kept, dropped, warnings"]
 ```

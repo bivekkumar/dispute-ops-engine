@@ -1,6 +1,6 @@
 # `app/extraction/nodes.py`
 
-The steps of the extraction agent.
+The steps of extraction.
 
 Source: [app/extraction/nodes.py](../../../../app/extraction/nodes.py)
 
@@ -11,12 +11,11 @@ flowchart TD
     SP --> EX["extract()<br/>llm.ask(Disputes)"]
     EX --> CK["check()"]
     CK --> AC{"after_check()"}
-    AC --> AG["agent()<br/>llm.ask_with_tools()"]
-    AC --> RU["rules()"]
-    AG --> AA{"after_agent()"}
-    AA -->|tool call| T["tools"]
-    T --> AG
-    AA -->|re-read| SP
-    AA -->|done| RU
-    RU --> AR["rules.apply_rules()"]
+    AC -->|no UTR, not tried| RV["read_again_with_vision()"]
+    RV --> PV["pdf.read_pdf(force_vision=True)"]
+    RV --> AR{"after_retry()"}
+    AR -->|improved| SP
+    AR -->|nothing new| RU["rules()"]
+    AC -->|otherwise| RU
+    RU --> APR["rules.apply_rules()"]
 ```

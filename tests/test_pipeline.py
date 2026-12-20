@@ -1,4 +1,4 @@
-"""The whole system: the supervisor's choices, extraction, tool loops and drafts."""
+"""The whole system: the supervisor's choices, extraction, the vision fallback and drafts."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ from dataclasses import replace
 
 import pytest
 from conftest import OWN_ACCOUNT, FakeModel, conversation, record
-from langchain_core.messages import AIMessage
 
 from app.extraction import nodes
 from app.pipeline import run_thread
@@ -15,11 +14,6 @@ from app.supervisor.agent import MAX_TURNS, TURN_LIMIT
 from app.sync.service import process_for_sync
 
 GOOD = record(utr="111111111111", bank_account_number=OWN_ACCOUNT, dispute_amount=("Rs. 500/-", 500.0))
-
-
-def reread() -> AIMessage:
-    """The agent asking to read document 0 again (a new message each time)."""
-    return AIMessage("", tool_calls=[{"name": "read_with_vision", "args": {"document_number": 0}, "id": "t1"}])
 
 
 def run(fetched, settings, mail=None):
@@ -118,37 +112,36 @@ def test_failed_draft_keeps_the_records(settings, use_model):
     assert len(result.records) == 1
 
 
-def test_agent_rereads_a_document_and_extracts_again(settings, use_model):
-    """No UTR at first: the agent reads with vision, and the new records replace the old."""
-    model = use_model(
-        FakeModel(records=[record()], later_records=[GOOD], turns=[reread()], transcript="UTR 111111111111")
-    )
+def test_no_utr_reads_again_with_vision_and_extracts_again(settings, use_model):
+    """The fallback: the new records replace the old ones."""
+    model = use_model(FakeModel(records=[record()], later_records=[GOOD], transcript="UTR 111111111111"))
 
     result = run(conversation(), settings)
 
-    assert model.calls == ["supervisor", "extract", "agent_turn", "vision", "agent_turn", "extract", "supervisor"]
+    assert model.calls == ["supervisor", "extract", "vision", "extract", "supervisor"]
     assert len(result.records) == 1
     assert result.dropped == []
 
 
-def test_agent_that_rereads_nothing_does_not_extract_again(settings, use_model):
+def test_vision_with_nothing_new_does_not_extract_again(settings, use_model):
     """No wasted second extraction."""
-    model = use_model(FakeModel(records=[record()]))
+    model = use_model(FakeModel(records=[record()], transcript=""))
 
     result = run(conversation(), settings)
 
-    assert model.calls == ["supervisor", "extract", "agent_turn", "supervisor"]
+    assert model.calls == ["supervisor", "extract", "vision", "supervisor"]
     assert [d["reason"] for d in result.dropped] == ["missing_utr"]
 
 
-def test_agent_cannot_loop_for_ever(settings, use_model):
-    """After three turns the tools are taken away and the run ends."""
-    model = use_model(FakeModel(turns=[reread() for _ in range(3)]))
+def test_the_fallback_runs_only_once(settings, use_model):
+    """Still no UTR after vision: stop, keep what was found."""
+    model = use_model(FakeModel(records=[record()], transcript="still nothing"))
 
     result = run(conversation(), settings)
 
+    assert model.calls.count("vision") == 1
+    assert model.calls.count("extract") == 2
     assert result.status == "empty"
-    assert model.calls.count("agent_turn") == 4
 
 
 def test_long_thread_is_split_into_parts(settings, use_model, monkeypatch):

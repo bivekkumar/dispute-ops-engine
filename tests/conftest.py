@@ -41,7 +41,6 @@ class FakeModel:
         reply: bool = False,
         records: list[dict[str, Any]] | None = None,
         later_records: list[dict[str, Any]] | None = None,
-        turns: list[AIMessage] | None = None,
         transcript: str = "scanned text",
         supervisor_error: Exception | None = None,
         garbled: bool = False,
@@ -53,7 +52,6 @@ class FakeModel:
         self.garbled = garbled
         self.records = records or []
         self.later_records = later_records
-        self.turns = list(turns or [])
         self.transcript = transcript
         self.supervisor_error = supervisor_error
         self.reply_error = reply_error
@@ -92,16 +90,8 @@ class FakeModel:
         return {"disputes": records}
 
     def bind_tools(self, tools, **_kwargs):
-        """Like LangChain: the model that is allowed to use tools."""
-        if "draft_reply" in [t.name for t in tools]:
-            return FakeSupervisor(self)
-        return self
-
-    async def ainvoke(self, messages):
-        """One turn of the extraction agent."""
-        self.calls.append("agent_turn")
-        self.sent.extend(messages)
-        return self.turns.pop(0) if self.turns else AIMessage("done")
+        """Like LangChain: the model that may use tools. Only the supervisor has tools."""
+        return FakeSupervisor(self)
 
 
 class FakeSupervisor:

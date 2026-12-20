@@ -8,5 +8,5 @@ Source: [tests/test_pipeline.py](../../../tests/test_pipeline.py)
 flowchart LR
     T["tests"] --> R["run_thread() and process_for_sync()"]
     F["FakeModel"] --> R
-    R --> A["assert: routing, tool loop, parts,<br/>vision, drafts, failures"]
+    R --> A["assert: routing, parts, vision fallback,<br/>drafts, failures"]
 ```

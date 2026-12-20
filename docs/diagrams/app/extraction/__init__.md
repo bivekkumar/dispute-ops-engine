@@ -1,6 +1,6 @@
 # `app/extraction/__init__.py`
 
-The extraction agent's folder.
+The extraction folder.
 
 Source: [app/extraction/__init__.py](../../../../app/extraction/__init__.py)
 

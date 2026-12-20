@@ -1,29 +1,24 @@
-"""The steps of the extraction agent. Each function is one box in its graph."""
+"""The steps of extraction. Each function is one box in its graph. No agent: the order is fixed."""
 
 from __future__ import annotations
 
 import hashlib
 from typing import Any
 
-from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.types import Send
 
 from app.extraction.pdf import read_pdf
-from app.extraction.prompts import AGENT_PROMPT, EXTRACT_PROMPT
+from app.extraction.prompts import EXTRACT_PROMPT
 from app.extraction.rules import apply_rules
 from app.extraction.schema import Disputes, flatten
 from app.extraction.state import ExtractionState
-from app.extraction.tools import PREVIEW_CHARS, TOOLS
 from app.shared.email import render_thread
-from app.shared.llm import ask, ask_with_tools
+from app.shared.llm import ask
 
 EXTRACT_MODEL = "gpt-4o"
-AGENT_MODEL = "gpt-4o-mini"
 # Long threads are cut into parts of about this many tokens.
 PART_TOKENS = 8_000
-# How many turns the agent gets before it loses its tools.
-MAX_AGENT_TURNS = 3
 # How much neighbouring parts repeat, so a record on a boundary is seen whole.
 OVERLAP = 500
 
@@ -42,7 +37,7 @@ async def read_documents(state: ExtractionState, config: RunnableConfig) -> dict
     return {"files": files, "texts": texts, "warnings": warnings}
 
 
-def split_into_parts(state: ExtractionState, config: RunnableConfig) -> list[Send]:
+def split_into_parts(state: ExtractionState) -> list[Send]:
     """Edge: cut a long thread into parts and extract each one in parallel.
 
     Later parts repeat the start of the emails, so shared details are not lost.
@@ -76,38 +71,33 @@ def check(state: ExtractionState) -> dict[str, Any]:
 
 
 def after_check(state: ExtractionState) -> str:
-    """Edge: if nothing usable was found, let the agent have one look."""
+    """Edge: no record with a UTR, and not tried yet? Read the documents again with vision."""
     found = any(r.get("utr") for r in state.get("records", []))
-    return "apply_rules" if found or state.get("turns") or not state["files"] else "agent"
+    if found or state.get("retried") or not state["files"]:
+        return "apply_rules"
+    return "read_again_with_vision"
 
 
-async def agent(state: ExtractionState, config: RunnableConfig) -> dict[str, Any]:
-    """Node: the model looks at the documents and may ask to re-read one."""
-    settings = config["configurable"]["settings"]
-    turns = state.get("turns", 0)
-    new = []
-    if not state.get("messages"):
-        overview = "\n\n".join(
-            f"Document {n} ({state['files'][n].file_name}, {len(t)} characters):\n{t[:PREVIEW_CHARS]}"
-            for n, t in sorted(state["texts"].items())
-        )
-        new = [SystemMessage(AGENT_PROMPT), HumanMessage(overview)]
-    tools = TOOLS if turns < MAX_AGENT_TURNS else []
-    answer = await ask_with_tools(
-        state["gate"], settings, AGENT_MODEL, tools, [*state.get("messages", []), *new]
-    )
-    update = {"messages": [*new, answer], "turns": turns + 1}
-    # Finished with better text in hand: forget the old records and extract again.
-    if not answer.tool_calls and state.get("reread"):
-        update["records"] = None
+async def read_again_with_vision(state: ExtractionState, config: RunnableConfig) -> dict[str, Any]:
+    """Node: the fallback. Read every document as pictures, in case its text layer was wrong."""
+    settings, gate = config["configurable"]["settings"], state["gate"]
+    texts, warnings = {}, list(state.get("warnings", []))
+    for number, file in enumerate(state["files"]):
+        text, unread = await read_pdf(file.data, gate, settings, force_vision=True)
+        if text:
+            texts[number] = text
+        if unread:
+            warnings.append(f"document {number}, read with vision: {unread} pages could not be read")
+    update: dict[str, Any] = {"retried": True, "improved": bool(texts), "warnings": warnings}
+    if texts:
+        # Better text: forget the old records, they are extracted again.
+        update |= {"texts": texts, "records": None}
     return update
 
 
-def after_agent(state: ExtractionState, config: RunnableConfig) -> str | list[Send]:
-    """Edge: run the requested tool, extract again, or move on to the rules."""
-    if state["messages"][-1].tool_calls:
-        return "tools"
-    return split_into_parts(state, config) if state.get("reread") else "apply_rules"
+def after_retry(state: ExtractionState) -> str | list[Send]:
+    """Edge: extract again if vision gave new text, otherwise keep what we have."""
+    return split_into_parts(state) if state["improved"] else "apply_rules"
 
 
 def rules(state: ExtractionState) -> dict[str, Any]:

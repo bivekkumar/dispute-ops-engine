@@ -14,7 +14,7 @@ from app.shared import llm
 
 
 def test_real_langchain_requests(settings, monkeypatch):
-    """Check what really goes over the wire for each agent, including the tool loop."""
+    """Check what really goes over the wire: the supervisor's tools, strict shapes, vision."""
     requests = []
     good = record(utr="111111111111", bank_account_number=OWN_ACCOUNT)
 
@@ -35,17 +35,12 @@ def test_real_langchain_requests(settings, monkeypatch):
             else:
                 message["content"] = "done"
         elif shape == "Disputes":
-            first = sum("read_with_vision" in str(r.get("tools")) for r in requests) == 0
+            first = not any("image_url" in str(r["messages"]) for r in requests)
             message["content"] = json.dumps({"disputes": [record()] if first else [good]})
         elif shape == "Transcript":
             message["content"] = json.dumps({"text": "UTR 111111111111"})
         elif shape == "Draft":
             message["content"] = json.dumps({"body": "Noted."})
-        elif not done:
-            call = {"name": "read_with_vision", "arguments": '{"document_number": 0}'}
-            message["tool_calls"] = [{"id": "t1", "type": "function", "function": call}]
-        else:
-            message["content"] = "done"
         choice = {"index": 0, "message": message, "finish_reason": "stop"}
         return httpx.Response(
             200, json={"id": "1", "object": "chat.completion", "created": 0, "model": "m", "choices": [choice]}
@@ -69,6 +64,3 @@ def test_real_langchain_requests(settings, monkeypatch):
     assert tools["extract_disputes"]["parameters"]["properties"] == {}
     assert tools["draft_reply"]["parameters"]["properties"] == {}
     assert all(r["parallel_tool_calls"] is False for r in requests if "draft_reply" in str(r.get("tools")))
-    tool = tools["read_with_vision"]
-    # The model may only choose the document; LangGraph fills in everything else.
-    assert list(tool["parameters"]["properties"]) == ["document_number"]

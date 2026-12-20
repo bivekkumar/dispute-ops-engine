@@ -9,8 +9,7 @@ from typing import Any
 
 import openai
 from langchain.agents.middleware import wrap_model_call
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
-from langchain_core.tools import BaseTool
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel
 
@@ -56,23 +55,6 @@ async def ask[Answer: BaseModel](
     answer = await model_with_shape.ainvoke([SystemMessage(gate.add_note(system)), HumanMessage(content)])
     # Put the hidden personal data back into the answer.
     return answer_type.model_validate(gate.restore(answer.model_dump()))
-
-
-async def ask_with_tools(
-    gate: Gate, settings: Settings, model: str, tools: list[BaseTool], messages: list[BaseMessage]
-) -> AIMessage:
-    """One agent turn: the model may answer, or ask to use a tool."""
-    safe: list[BaseMessage] = []
-    for message in messages:
-        if isinstance(message, HumanMessage | ToolMessage):
-            message = message.model_copy(update={"content": gate.clean(str(message.content))})
-        safe.append(message)
-    # The first message is the instructions; add the note about placeholders.
-    safe[0] = SystemMessage(gate.add_note(str(safe[0].content)))
-    llm = chat_model(model, settings)
-    answer = await (llm.bind_tools(tools) if tools else llm).ainvoke(safe)
-    # A garbled tool request cannot be answered and would break the next turn: drop it.
-    return answer.model_copy(update={"invalid_tool_calls": [], "additional_kwargs": {}})
 
 
 def gate_middleware(gate: Gate):

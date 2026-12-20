@@ -73,7 +73,7 @@ def test_nothing_reaches_any_agent_unmasked(settings, use_model):
 
     asyncio.run(run_thread(conversation(body=body, attachment="Officer phone 9876543210"), settings))
 
-    assert {"supervisor", "extract", "agent_turn", "reply"} <= set(model.calls)
+    assert {"supervisor", "extract", "vision", "reply"} <= set(model.calls)
     sent = " ".join(str(m.content) for m in model.sent)
     assert "[[PHONE_1]]" in sent
     # The supervisor is told what the placeholders mean.

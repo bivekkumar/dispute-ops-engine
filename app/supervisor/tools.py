@@ -26,7 +26,7 @@ EXTRACTION = build_extraction()
 
 
 async def run_extraction(email: FetchedConversation, gate: Gate, config: RunnableConfig) -> dict[str, Any]:
-    """Run the extraction agent on one thread."""
+    """Run extraction on one thread."""
     state = await EXTRACTION.ainvoke({"email": email, "gate": gate}, config)
     return {"extracted": True, **{key: state[key] for key in ("kept", "dropped", "warnings")}}
 

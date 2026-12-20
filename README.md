@@ -1,15 +1,15 @@
 # Dispute Extraction Engine
 
-A multi-agent system that triages a dispute mailbox. For every email conversation a **supervisor
-agent** decides what has to happen; an **extraction agent** turns dispute notices and their PDF
-attachments into structured records; a **draft-reply agent** writes an answer for a human to review.
+An AI system that triages a dispute mailbox. For every email conversation a **supervisor agent**
+decides what has to happen and calls two tools: **extraction** turns dispute notices and their PDF
+attachments into structured records, and **draft reply** writes an answer for a person to review.
 
 "Acme Finserv" is a fictional client. All account numbers, IFSC codes and addresses here are dummy values.
 
 ```mermaid
 flowchart LR
     O[Outlook mailbox<br/>Microsoft Graph] --> S{Supervisor agent}
-    S -->|extract| E[Extraction agent<br/>PDF text / vision / tools]
+    S -->|extract| E[Extraction<br/>PDF text / vision]
     S -->|reply| R[Draft-reply agent]
     S -->|neither| X[Skip]
     E --> T[Client rules<br/>plain code]
@@ -22,7 +22,7 @@ flowchart LR
 
 1. An email arrives in the dispute mailbox.
 2. The **supervisor** reads it and decides what is needed.
-3. If it reports a dispute, the **extraction agent** pulls out the details (amount, transaction number, account and so on).
+3. If it reports a dispute, **extraction** pulls out the details (amount, transaction number, account and so on).
 4. Ordinary code, not AI, checks those details against the client's rules.
 5. If someone is waiting for an answer, the **reply agent** writes a draft. A person reviews and sends it.
 
@@ -33,19 +33,20 @@ flowchart LR
 [agent.py](app/supervisor/agent.py) and its [tools](app/supervisor/tools.py), then
 [extraction](app/extraction/graph.py) and [reply](app/reply/agent.py).
 
-## Agents
+## The supervisor and its tools
 
-The **supervisor is an autonomous agent** ([agent.py](app/supervisor/agent.py)). It has the extraction and
-reply agents as **tools**, and chooses which to call and in what order.
+The **supervisor is an autonomous agent** ([agent.py](app/supervisor/agent.py)). Extraction and the draft
+reply are its **tools** ([tools.py](app/supervisor/tools.py)); it chooses which to call and in what order.
+Neither tool is an agent: each runs fixed steps.
 
-| Agent | Decides | Does not | Model |
+| Part | Decides | Does not | Model |
 | --- | --- | --- | --- |
 | **Supervisor** ([app/supervisor](app/supervisor)) | extract, reply, both or neither | extract values or write replies | `gpt-4o-mini` |
-| **Extraction** ([app/extraction](app/extraction)) | whether a document must be read again with vision | keep or reject records | `gpt-4o` to extract, `gpt-4o-mini` as agent |
+| **Extraction** ([app/extraction](app/extraction)) | nothing: fixed steps, with a vision fallback | keep or reject records (rules do) | `gpt-4o` |
 | **Draft reply** ([app/reply](app/reply)) | the wording of a draft | send mail, promise outcomes | `gpt-4o` |
 
 Built from LangChain's `create_agent` for the supervisor, and a LangGraph graph for extraction (typed state
-with reducers, `Send` to extract the parts of a long thread in parallel, `ToolNode` for re-reading a document).
+with reducers, `Send` to extract the parts of a long thread in parallel).
 
 ### Guardrails
 
@@ -82,9 +83,9 @@ OpenAI-compatible model endpoint.
 | **Structured extraction** | Strict-JSON-schema calls fill one record per dispute. Long threads are split into parts of about 8,000 tokens, three at a time. |
 | **Acme validation rules** | Plain code normalises amounts, dates and layer, checks ownership (Acme accounts, IFSC, `ZACME` virtual accounts), derives fields, de-duplicates, and keeps or drops each record with a reason. |
 | **Duplicate attachments** | Attachments in one conversation with identical bytes (same SHA-256) are read and extracted once, whatever their file names. Storage still keeps every copy. |
-| **Supervisor routing** | Each conversation goes to the extraction agent, the draft-reply agent, both or neither. |
+| **Supervisor routing** | Each conversation goes to extraction, the draft reply, both or neither. |
 | **Draft replies** | A reply draft for human review, optionally saved to Outlook Drafts. Never sent. |
-| **Agent escalation** | The straight path runs first. The tool-using agent runs only when no UTR was found (see §2.4). |
+| **Vision fallback** | If the first pass finds no UTR, every document is read again as pictures and extracted once more (see §2.4). |
 
 ### The dispute record
 
@@ -117,7 +118,7 @@ clean → why_drop → add_fixed_values → rename to the client's field names
 ### 2.1 Pipeline (shared by both execution modes)
 
 1. **Fetch.** Graph returns the conversation and its PDF attachments.
-2. **Decide.** The supervisor reads the subject, message bodies and attachment names, and calls the agents it needs.
+2. **Decide.** The supervisor reads the subject, message bodies and attachment names, and calls the tools it needs.
 3. **Extract** (if picked). Identical attachments are collapsed and read, then the record form is filled.
 4. **Client rules.** Each record is kept or dropped, with a reason.
 5. **Draft a reply** (if picked), with the kept records as context.
@@ -179,12 +180,12 @@ account number cannot end up in a key:
 - **Encryption:** set the bucket's default encryption. AWS S3 encrypts new objects by default; use
   a KMS key there if your policy requires one.
 
-### 2.4 When the tool-using agent runs
+### 2.4 The vision fallback
 
-Only when the first extraction found **no UTR** and the thread has attachments. The agent may call
-`read_with_vision` on a document whose text looks wrong; the records are then extracted again. It gets
-three turns with the tool, then must finish. Otherwise the records from the first pass go straight to
-the rules.
+Only when the first extraction found **no UTR** and the thread has attachments: every document is read
+again page by page as pictures, in case its text layer was wrong, and the thread is extracted once more.
+The new records replace the old. If vision gives no new text, the first records go to the rules. The
+fallback runs at most once.
 
 ---
 
@@ -410,7 +411,7 @@ limits on pages and attachments, the size of the parts of a long thread, and the
 
 | Model | Used by |
 | --- | --- |
-| `gpt-4o-mini` | supervisor, extraction agent |
+| `gpt-4o-mini` | supervisor |
 | `gpt-4o` | extraction, reading scanned pages, reply |
 
 ---
@@ -423,7 +424,7 @@ app/
   main.py           HTTP routes
   config.py         settings
   supervisor/       agent, tools, state, prompts
-  extraction/       graph, nodes, state, tools, pdf, schema, rules, prompts
+  extraction/       graph, nodes, state, pdf, schema, rules, prompts
   reply/            agent, prompts
   shared/           llm, security, email, outlook, cleaners
   sync/             scheduled sync: service, tables, db, storage
@@ -439,7 +440,7 @@ ruff check .
 pytest
 ```
 
-The tests need no API key, mailbox or network. They cover routing, the tool loop, long threads, scanned pages, the
+The tests need no API key, mailbox or network. They cover routing, the vision fallback, long threads, scanned pages, the
 security gate, client rules, draft saving and how the sync calls the graph. They do not measure model accuracy, and do not exercise the Postgres or S3 paths.
 
 ## 9. Current limits

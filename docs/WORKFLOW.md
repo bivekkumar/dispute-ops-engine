@@ -11,7 +11,7 @@ flowchart TD
     S["Scheduled sync (sync/service.py)"] --> OC
     OC --> RT["pipeline.run_thread()"]
     RT --> SU["Supervisor agent"]
-    SU <-->|tool: extract_disputes| EX["Extraction agent"]
+    SU <-->|tool: extract_disputes| EX["Extraction"]
     SU <-->|tool: draft_reply| RE["Reply agent"]
     SU --> CK["Safety rules in code"]
     CK --> OUT["ConversationResult"]
@@ -44,8 +44,8 @@ sequenceDiagram
     E->>M: each part of the thread
     M-->>E: dispute records
     opt no UTR found
-        E->>M: agent turn with tool
-        M-->>E: read document n again
+        E->>M: every page as a picture
+        M-->>E: new text, extracted again
     end
     E->>E: client rules
     E-->>S: records
@@ -63,7 +63,8 @@ sequenceDiagram
 
 ## 3. The agents
 
-The supervisor is a LangChain agent: it loops between the model and its tools until the model is done.
+The supervisor is the only agent: it loops between the model and its tools until the model is done.
+Extraction and reply are fixed steps it calls.
 
 ```mermaid
 flowchart TD
@@ -76,12 +77,10 @@ flowchart TD
     subgraph extraction
         read_documents -.->|one per part| extract
         extract --> check
-        check -.-> agent
+        check -.-> read_again_with_vision
         check -.-> apply_rules
-        agent -.-> reread["tools: read_with_vision"]
-        reread --> agent
-        agent -.-> extract
-        agent -.-> apply_rules
+        read_again_with_vision -.-> extract
+        read_again_with_vision -.-> apply_rules
     end
     subgraph reply
         write_draft
@@ -102,14 +101,14 @@ Rules checked in code, whatever the supervisor decides:
 
 ## 4. What travels in the state
 
-The supervisor and the extraction agent each keep their own state, so their chats never mix.
+The supervisor and extraction each keep their own state.
 
 | State | Given | Working notes | Result |
 | --- | --- | --- | --- |
 | [SupervisorState](../app/supervisor/state.py) | `email`, `gate` | `messages`, `extracted`, `drafted` | `kept`, `dropped`, `warnings`, `draft_reply`, `reply_error` |
-| [ExtractionState](../app/extraction/state.py) | `email`, `gate` | `files`, `texts`, `records`, `messages`, `turns`, `reread` | `kept`, `dropped`, `warnings` |
+| [ExtractionState](../app/extraction/state.py) | `email`, `gate` | `files`, `texts`, `records`, `retried`, `improved` | `kept`, `dropped`, `warnings` |
 
-The reply agent reads the supervisor's state.
+The reply step reads the supervisor's state.
 
 ## 5. The security gate
 

@@ -6,15 +6,14 @@ Start with the [end-to-end workflow](../WORKFLOW.md).
 | --- | --- |
 | [app/__init__.py](app/__init__.md) | The top package. |
 | [app/config.py](app/config.md) | Reads settings from the environment. |
-| [app/extraction/__init__.py](app/extraction/__init__.md) | The extraction agent's folder. |
-| [app/extraction/graph.py](app/extraction/graph.md) | The extraction agent as a graph. |
-| [app/extraction/nodes.py](app/extraction/nodes.md) | The steps of the extraction agent. |
+| [app/extraction/__init__.py](app/extraction/__init__.md) | The extraction folder. |
+| [app/extraction/graph.py](app/extraction/graph.md) | Extraction as a graph. The steps are fixed. |
+| [app/extraction/nodes.py](app/extraction/nodes.md) | The steps of extraction. |
 | [app/extraction/pdf.py](app/extraction/pdf.md) | Text out of PDFs, with vision for scans. |
-| [app/extraction/prompts.py](app/extraction/prompts.md) | What the extraction agent is told. |
+| [app/extraction/prompts.py](app/extraction/prompts.md) | What the extraction model is told. |
 | [app/extraction/rules.py](app/extraction/rules.md) | The client's rules. Plain code, no AI. |
 | [app/extraction/schema.py](app/extraction/schema.md) | The form the model fills in. |
-| [app/extraction/state.py](app/extraction/state.md) | The extraction agent's notebook. |
-| [app/extraction/tools.py](app/extraction/tools.md) | The tool the extraction agent can call. |
+| [app/extraction/state.py](app/extraction/state.md) | What travels through the extraction graph. |
 | [app/main.py](app/main.md) | The web API. |
 | [app/pipeline.py](app/pipeline.md) | Hands one thread to the supervisor and collects the result. |
 | [app/reply/__init__.py](app/reply/__init__.md) | The reply agent's folder. |

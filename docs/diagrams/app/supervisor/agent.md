@@ -11,7 +11,7 @@ flowchart TD
     B --> L["turn_limit()"]
     L --> G["gate_middleware()"]
     G --> M{"model chooses"}
-    M -->|extract_disputes| E["extraction agent"]
+    M -->|extract_disputes| E["extraction"]
     M -->|draft_reply| R["reply agent"]
     E --> L
     R --> L
