@@ -30,7 +30,6 @@ from app.sync.tables import stored_files
 RESULT_SCHEMA_VERSION = 1
 
 _SLUG_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
-_PREFIX_RE = re.compile(r"(?:[a-z0-9][a-z0-9._-]*/)*")
 #: Every key must match this: lowercase letters, digits and ``._-/`` only.
 _KEY_RE = re.compile(r"[a-z0-9][a-z0-9._/-]{0,1023}")
 _EXTENSIONS = {"application/pdf": "pdf", "application/json": "json"}
@@ -85,18 +84,6 @@ def check_key(key: str) -> str:
     return key
 
 
-def normalize_prefix(prefix: str) -> str:
-    """Tidy the optional folder prefix."""
-    prefix = prefix.strip()
-    if prefix and not prefix.endswith("/"):
-        prefix += "/"
-    if not _PREFIX_RE.fullmatch(prefix):
-        raise ValueError(
-            f"S3_PREFIX {prefix!r} may only contain lowercase letters, digits, '._-' and '/'"
-        )
-    return prefix
-
-
 def _slug(tenant_slug: str) -> str:
     """Check that the client name is safe to use in a path."""
     if not _SLUG_RE.fullmatch(tenant_slug):
@@ -109,15 +96,14 @@ def _day(when: datetime) -> str:
     return when.astimezone(UTC).strftime("%Y/%m/%d")
 
 
-def result_key(prefix: str, tenant_slug: str, result_id: UUID, created_at: datetime) -> str:
+def result_key(tenant_slug: str, result_id: UUID, created_at: datetime) -> str:
     """Build the path of a result file."""
     return check_key(
-        f"{normalize_prefix(prefix)}{_slug(tenant_slug)}/results/{_day(created_at)}/{result_id}.json"
+        f"{_slug(tenant_slug)}/results/{_day(created_at)}/{result_id}.json"
     )
 
 
 def attachment_key(
-    prefix: str,
     tenant_slug: str,
     owner_id: UUID,
     received_at: datetime,
@@ -129,7 +115,7 @@ def attachment_key(
         raise ValueError("sha256 must be 64 lowercase hex characters")
     ext = _EXTENSIONS.get(content_type, "bin")
     return check_key(
-        f"{normalize_prefix(prefix)}{_slug(tenant_slug)}/attachments/"
+        f"{_slug(tenant_slug)}/attachments/"
         f"{_day(received_at)}/{owner_id}/{sha256}.{ext}"
     )
 
@@ -147,9 +133,6 @@ class S3ObjectStore:
         if missing := settings.missing():
             raise StorageError(f"storage is not configured: missing {', '.join(missing)}")
         self.bucket = settings.bucket
-        self.prefix = normalize_prefix(settings.prefix)
-        self._sse = settings.sse
-        self._kms_key_id = settings.kms_key_id
         self._client = client or self._make_client(settings)
 
     @staticmethod
@@ -163,7 +146,8 @@ class S3ObjectStore:
                 connect_timeout=5,
                 read_timeout=60,
                 retries={"max_attempts": 5, "mode": "standard"},
-                s3={"addressing_style": s.addressing_style or "auto"},
+                # MinIO (a custom endpoint) needs path-style addresses; AWS picks its own.
+                s3={"addressing_style": "path" if s.endpoint_url else "auto"},
             )
         }
         if s.endpoint_url:
@@ -203,7 +187,7 @@ class S3ObjectStore:
         return True
 
     async def put(self, key: str, data: bytes, content_type: str) -> PutResult:
-        """Upload a file with a checksum and optional encryption."""
+        """Upload a file with a checksum. Encryption at rest is the bucket's default."""
         check_key(key)
         digest = hashlib.sha256(data).digest()
         params: dict[str, Any] = {
@@ -214,10 +198,6 @@ class S3ObjectStore:
             # The server re-computes this and rejects the upload on mismatch.
             "ChecksumSHA256": base64.b64encode(digest).decode(),
         }
-        if self._sse:
-            params["ServerSideEncryption"] = self._sse
-            if self._sse == "aws:kms":
-                params["SSEKMSKeyId"] = self._kms_key_id
         await self._call("put_object", key, **params)
         return PutResult(key=key, size_bytes=len(data), sha256=digest.hex())
 
@@ -331,56 +311,52 @@ async def save_conversation_files(
     fetched: FetchedConversation,
     result: Mapping[str, Any],
     email_ids: Mapping[str, UUID],
-    store_attachments: bool = True,
     now: datetime | None = None,
 ) -> list[SavedFile]:
     """Save a thread's PDFs and result file, and record them."""
-    prefix = getattr(store, "prefix", "")
     created_at = now or datetime.now(UTC)
     received = {m.message_id: m.received_at for m in fetched.bundle.messages}
     saved: list[SavedFile] = []
     manifest: list[dict[str, Any]] = []
 
-    if store_attachments:
-        for doc in fetched.documents.values():
-            message_id = doc.doc_id.split("::", 1)[0]
-            email_id = email_ids.get(message_id)
-            sha = sha256_hex(doc.data)
-            key = attachment_key(
-                prefix,
-                tenant_slug,
-                email_id or result_id,
-                received.get(message_id, created_at),
-                sha,
-                doc.mime_type,
+    for doc in fetched.documents.values():
+        message_id = doc.doc_id.split("::", 1)[0]
+        email_id = email_ids.get(message_id)
+        sha = sha256_hex(doc.data)
+        key = attachment_key(
+            tenant_slug,
+            email_id or result_id,
+            received.get(message_id, created_at),
+            sha,
+            doc.mime_type,
+        )
+        existing = await _live_file_id(conn, store.bucket, key)
+        if existing is not None:
+            file_id, uploaded = existing, False
+        else:
+            put = await store.put(key, doc.data, doc.mime_type)
+            file_id = await record_stored_file(
+                conn,
+                kind="attachment",
+                bucket=store.bucket,
+                put=put,
+                content_type=doc.mime_type,
+                result_id=result_id,
+                email_id=email_id,
             )
-            existing = await _live_file_id(conn, store.bucket, key)
-            if existing is not None:
-                file_id, uploaded = existing, False
-            else:
-                put = await store.put(key, doc.data, doc.mime_type)
-                file_id = await record_stored_file(
-                    conn,
-                    kind="attachment",
-                    bucket=store.bucket,
-                    put=put,
-                    content_type=doc.mime_type,
-                    result_id=result_id,
-                    email_id=email_id,
-                )
-                uploaded = True
-            saved.append(SavedFile(file_id, "attachment", key, sha, len(doc.data), uploaded))
-            # File names are personal data: they go inside the private object only.
-            manifest.append(
-                {
-                    "object_key": key,
-                    "sha256": sha,
-                    "size_bytes": len(doc.data),
-                    "content_type": doc.mime_type,
-                    "file_name": doc.file_name,
-                    "message_id": message_id,
-                }
-            )
+            uploaded = True
+        saved.append(SavedFile(file_id, "attachment", key, sha, len(doc.data), uploaded))
+        # File names are personal data: they go inside the private object only.
+        manifest.append(
+            {
+                "object_key": key,
+                "sha256": sha,
+                "size_bytes": len(doc.data),
+                "content_type": doc.mime_type,
+                "file_name": doc.file_name,
+                "message_id": message_id,
+            }
+        )
 
     document = {
         "schema_version": RESULT_SCHEMA_VERSION,
@@ -389,11 +365,10 @@ async def save_conversation_files(
         "conversation_id": fetched.bundle.conversation_id,
         "created_at": created_at,
         "attachments": manifest,
-        "attachments_stored": store_attachments,
         "result": dict(result),
     }
     body = dump_json(document)
-    key = result_key(prefix, tenant_slug, result_id, created_at)
+    key = result_key(tenant_slug, result_id, created_at)
     put = await store.put(key, body, "application/json")
     file_id = await record_stored_file(
         conn,

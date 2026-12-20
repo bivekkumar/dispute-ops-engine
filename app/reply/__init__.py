@@ -1,1 +1,1 @@
-"""Agent 3: reply, which drafts an answer for a person to review."""
+"""The reply agent, which drafts an answer for a person to review."""

@@ -13,7 +13,7 @@ flowchart TD
     T -->|yes| K["keep the text"]
     T -->|no| B{"blank?"}
     B -->|yes| SK["skip"]
-    B -->|no| L{"under OCR_MAX_PAGES?"}
+    B -->|no| L{"under MAX_SCANNED_PAGES?"}
     L -->|no| U
     L -->|yes| V["llm.ask(Transcript) with page picture"]
     V -->|ok| K

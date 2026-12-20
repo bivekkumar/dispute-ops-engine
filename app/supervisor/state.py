@@ -2,24 +2,22 @@
 
 from __future__ import annotations
 
-from typing import Any, NotRequired
+from typing import NotRequired
 
 from langchain.agents import AgentState
 
+from app.extraction.state import ExtractionResult
 from app.shared.outlook import FetchedConversation
 from app.shared.security import Gate
 
 
-class SupervisorState(AgentState):
-    """``AgentState`` already holds the messages."""
+class SupervisorState(AgentState, ExtractionResult):
+    """``AgentState`` holds the chat; ``ExtractionResult`` holds kept, dropped and warnings."""
 
     email: FetchedConversation
     gate: Gate
     # Written by extract_disputes.
     extracted: NotRequired[bool]
-    kept: NotRequired[list[dict[str, Any]]]
-    dropped: NotRequired[list[dict[str, Any]]]
-    warnings: NotRequired[list[str]]
     # Written by draft_reply.
     drafted: NotRequired[bool]
     draft_reply: NotRequired[str]

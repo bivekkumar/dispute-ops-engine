@@ -76,6 +76,8 @@ def test_nothing_reaches_any_agent_unmasked(settings, use_model):
     assert {"supervisor", "extract", "agent_turn", "reply"} <= set(model.calls)
     sent = " ".join(str(m.content) for m in model.sent)
     assert "[[PHONE_1]]" in sent
+    # The supervisor is told what the placeholders mean.
+    assert "stands for a hidden value" in str(model.supervisor_seen[0].content)
     assert "9876543210" not in sent and "482913" not in sent
 
 

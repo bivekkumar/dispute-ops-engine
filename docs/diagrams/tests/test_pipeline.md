@@ -1,8 +1,8 @@
-# `tests/test_graph.py`
+# `tests/test_pipeline.py`
 
-Checks the whole workflow.
+Checks the whole flow: the supervisor's choices, extraction, drafts.
 
-Source: [tests/test_graph.py](../../../tests/test_graph.py)
+Source: [tests/test_pipeline.py](../../../tests/test_pipeline.py)
 
 ```mermaid
 flowchart LR

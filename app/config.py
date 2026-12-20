@@ -1,5 +1,7 @@
-"""All settings, read from environment variables or the .env file.
+"""Settings that differ between installations, read from the environment or the .env file.
 
+Only logins, addresses and on/off switches are here. Fixed values such as model
+names and limits are constants next to the code that uses them.
 Nothing secret is written in the code. See .env.example for every variable.
 """
 
@@ -7,7 +9,6 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -20,12 +21,6 @@ load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
 def _env(name: str, default: str = "") -> str:
     """Read one environment variable as text."""
     return os.environ.get(name, default).strip()
-
-
-def _int(name: str, default: int) -> int:
-    """Read one environment variable as a whole number."""
-    raw = _env(name)
-    return int(raw) if raw else default
 
 
 def _bool(name: str, default: bool) -> bool:
@@ -48,20 +43,10 @@ class StorageSettings:
     endpoint_url: str = field(default_factory=lambda: _env("S3_ENDPOINT_URL"))
     region: str = field(default_factory=lambda: _env("S3_REGION"))
     bucket: str = field(default_factory=lambda: _env("S3_BUCKET"))
-    #: Optional key prefix inside the bucket (e.g. ``dispute/``), so one bucket
-    #: can be shared. Lowercase letters, digits, ``._-/`` only.
-    prefix: str = field(default_factory=lambda: _env("S3_PREFIX"))
     access_key_id: str = field(default_factory=lambda: _env("S3_ACCESS_KEY_ID"), repr=False)
     secret_access_key: str = field(
         default_factory=lambda: _env("S3_SECRET_ACCESS_KEY"), repr=False
     )
-    #: ``path`` for MinIO; ``auto`` (virtual-hosted) for AWS.
-    addressing_style: str = field(default_factory=lambda: _env("S3_ADDRESSING_STYLE", "auto"))
-    #: Server-side encryption: empty (MinIO without KMS), ``AES256`` or ``aws:kms``.
-    sse: str = field(default_factory=lambda: _env("S3_SSE"))
-    kms_key_id: str = field(default_factory=lambda: _env("S3_KMS_KEY_ID"), repr=False)
-    #: Store PDF attachments as well as the result JSON.
-    store_attachments: bool = field(default_factory=lambda: _bool("STORE_ATTACHMENTS", True))
 
     def missing(self) -> list[str]:
         """List the required storage settings that are not filled in."""
@@ -69,8 +54,6 @@ class StorageSettings:
         # One key without the other is a configuration mistake, not "use the role".
         if bool(self.access_key_id) != bool(self.secret_access_key):
             out.append("S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY (set both or neither)")
-        if self.sse == "aws:kms" and not self.kms_key_id:
-            out.append("S3_KMS_KEY_ID (required when S3_SSE=aws:kms)")
         return out
 
 
@@ -95,26 +78,6 @@ class OutlookSettings:
         return [n for n, v in names.items() if not v]
 
 
-def _minutes_list(name: str, default: str) -> tuple[int, ...]:
-    """Read a list such as "15,30,60" as numbers of minutes."""
-    raw = _env(name, default)
-    try:
-        values = tuple(int(part) for part in raw.split(",") if part.strip())
-    except ValueError:
-        raise ValueError(f"{name} must be comma-separated whole minutes, got {raw!r}") from None
-    if any(v < 1 for v in values):
-        raise ValueError(f"{name}: every delay must be at least 1 minute, got {raw!r}")
-    return values
-
-
-def _at_least(name: str, default: int, minimum: int) -> int:
-    """Read a whole number and reject it if it is below the minimum."""
-    value = _int(name, default)
-    if value < minimum:
-        raise ValueError(f"{name} must be a whole number >= {minimum}, got {value}")
-    return value
-
-
 @dataclass(frozen=True)
 class DatabaseSettings:
     """How to connect to the PostgreSQL database."""
@@ -134,106 +97,36 @@ class DatabaseSettings:
 
 @dataclass(frozen=True)
 class SchedulerSettings:
-    """Options for the scheduled sync: how often, how many emails, when to retry."""
+    """The scheduled sync: switched on from the environment, with fixed timings."""
 
     enabled: bool = field(default_factory=lambda: _bool("SCHEDULER_ENABLED", False))
-    #: Minutes between run starts. A run longer than this delays the next one;
-    #: runs never overlap.
-    interval_minutes: int = field(
-        default_factory=lambda: _at_least("SCHEDULE_INTERVAL_MINUTES", 15, 1)
-    )
-    #: Emails claimed per run, whole threads newest first. Due retries count
-    #: toward it. A single thread over the limit is still taken whole.
-    email_limit: int = field(default_factory=lambda: _at_least("SCHEDULE_EMAIL_LIMIT", 25, 1))
-    #: Wait before each retry; when all are used up the email is needs_review.
-    #: "15,30,60" = first try + 3 retries.
-    retry_backoff_minutes: tuple[int, ...] = field(
-        default_factory=lambda: _minutes_list("SCHEDULE_RETRY_BACKOFF_MINUTES", "15,30,60")
-    )
-    lock_lease_minutes: int = field(
-        default_factory=lambda: _at_least("SCHEDULE_LOCK_LEASE_MINUTES", 30, 1)
-    )
-    scan_overlap_minutes: int = field(
-        default_factory=lambda: _at_least("SCHEDULE_SCAN_OVERLAP_MINUTES", 60, 0)
-    )
-    scan_page_size: int = field(default_factory=lambda: _at_least("SCHEDULE_SCAN_PAGE_SIZE", 50, 1))
-    scan_max_pages: int = field(default_factory=lambda: _at_least("SCHEDULE_SCAN_MAX_PAGES", 20, 1))
-    #: ``now`` (no backfill) or an ISO date-time; parsed by ``first_run_floor``.
-    first_run_from: str = field(default_factory=lambda: _env("SCHEDULE_FIRST_RUN_FROM", "now"))
-    #: Days to keep stored objects; 0 keeps them forever. Rows are never deleted.
-    attachment_retention_days: int = field(
-        default_factory=lambda: _at_least("RETENTION_ATTACHMENT_DAYS", 90, 0)
-    )
-    result_retention_days: int = field(
-        default_factory=lambda: _at_least("RETENTION_RESULT_DAYS", 180, 0)
-    )
-
-    def __post_init__(self) -> None:
-        """Check the start date as soon as settings load, so mistakes show up early."""
-        if self.first_run_from.lower() != "now":
-            self.first_run_floor(None)  # raises on a bad value
-
-    def first_run_floor(self, source_created_at: datetime | None) -> datetime | None:
-        """The oldest email the sync will ever look at."""
-        if self.first_run_from.lower() == "now":
-            return source_created_at
-        try:
-            value = datetime.fromisoformat(self.first_run_from)
-        except ValueError:
-            raise ValueError(
-                f"SCHEDULE_FIRST_RUN_FROM must be 'now' or an ISO date-time, "
-                f"got {self.first_run_from!r}"
-            ) from None
-        if value.tzinfo is None:
-            raise ValueError("SCHEDULE_FIRST_RUN_FROM needs a time zone, e.g. +05:30 or Z")
-        return value
+    #: Minutes between run starts. Runs never overlap.
+    interval_minutes: int = 15
+    #: Emails claimed per run, as whole threads, newest first.
+    email_limit: int = 25
+    #: Waits before each retry; after the last, the email needs a person.
+    retry_backoff_minutes: tuple[int, ...] = (15, 30, 60)
+    #: How long a run's lock and claims last, renewed while it works.
+    lock_lease_minutes: int = 30
+    #: Each scan re-reads this far back, for mail that arrives late.
+    scan_overlap_minutes: int = 60
+    #: Messages per Microsoft Graph page, and pages per run.
+    scan_page_size: int = 50
+    scan_max_pages: int = 20
+    #: Days to keep stored files. Database rows are kept.
+    attachment_retention_days: int = 90
+    result_retention_days: int = 180
 
 
 @dataclass(frozen=True)
 class Settings:
-    """The main settings: mailbox, AI models, reading of PDFs and limits."""
+    """The main settings: the mailbox, the model endpoint and the draft switch."""
+
     outlook: OutlookSettings = field(default_factory=OutlookSettings)
-
-    llm_base_url: str = field(
-        default_factory=lambda: _env("LLM_BASE_URL", "https://api.openai.com/v1")
-    )
+    llm_base_url: str = field(default_factory=lambda: _env("LLM_BASE_URL", "https://api.openai.com/v1"))
     llm_api_key: str = field(default_factory=lambda: _env("LLM_API_KEY"), repr=False)
-
-    extract_model: str = field(default_factory=lambda: _env("EXTRACT_MODEL", "gpt-4o"))
-    vision_model: str = field(default_factory=lambda: _env("VISION_MODEL", "gpt-4o"))
-    agent_model: str = field(default_factory=lambda: _env("AGENT_MODEL", "gpt-4o-mini"))
-
-    supervisor_model: str = field(
-        default_factory=lambda: _env("SUPERVISOR_MODEL", "gpt-4o-mini")
-    )
-    reply_model: str = field(default_factory=lambda: _env("REPLY_MODEL", "gpt-4o"))
-    #: Also save drafts to the mailbox's Drafts folder. Needs Mail.ReadWrite.
-    #: Nothing is ever sent.
-    save_drafts_to_outlook: bool = field(
-        default_factory=lambda: _bool("SAVE_DRAFTS_TO_OUTLOOK", False)
-    )
-
-    #: Pages rendered as images per read (scanned pages read by the vision model: paid
-    #: per page). 0 = no cap. Native PDF text is never capped.
-    ocr_max_pages: int = field(default_factory=lambda: _at_least("OCR_MAX_PAGES", 40, 0))
-
-    #: Long threads are split into parts of about this size, sent this many at a time.
-    extract_chunk_tokens: int = field(
-        default_factory=lambda: _at_least("EXTRACT_CHUNK_TOKENS", 8_000, 1_000)
-    )
-    extract_concurrency: int = field(
-        default_factory=lambda: _at_least("EXTRACT_CONCURRENCY", 3, 1)
-    )
-
-    #: How many messages one fetch pulls, and how far back the first one looks.
-    page_limit: int = field(default_factory=lambda: _int("PAGE_LIMIT", 25))
-    lookback_days: int = field(default_factory=lambda: _int("LOOKBACK_DAYS", 7))
-
-    #: Largest attachment to download, in bytes. Keeps a 40MB scanned bundle
-    #: from being pulled into memory.
-    max_attachment_bytes: int = field(
-        default_factory=lambda: _int("MAX_ATTACHMENT_BYTES", 5_000_000)
-    )
+    #: Also save drafts to the mailbox's Drafts folder. Needs Mail.ReadWrite. Nothing is ever sent.
+    save_drafts_to_outlook: bool = field(default_factory=lambda: _bool("SAVE_DRAFTS_TO_OUTLOOK", False))
 
     def missing(self) -> list[str]:
         """List the settings needed before any email can be processed."""

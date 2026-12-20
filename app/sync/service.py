@@ -33,7 +33,9 @@ import sqlalchemy as sa
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
-from app.config import SchedulerSettings, SyncSettings, load_sync_settings
+from app.config import SchedulerSettings, Settings, SyncSettings, load_sync_settings
+from app.extraction.rules import CLIENT_SLUG, EXTRA_FIELD_NAMES
+from app.pipeline import run_thread
 from app.shared.outlook import FetchedConversation, MessagePage, OutlookClient
 from app.sync.storage import ObjectStore, S3ObjectStore, StorageError, save_conversation_files
 from app.sync.tables import (
@@ -75,8 +77,8 @@ class KeptRow:
     """One record ready to be saved in the database."""
 
     columns: dict[str, Any]  # standard + derived fields, by column name
-    extras: dict[str, Any]  # the tenant's extra fields
-    output: dict[str, Any]  # exactly what the tenant's to_output() produced
+    extras: dict[str, Any]  # the client's extra fields
+    output: dict[str, Any]  # the record with the client's own field names
 
 
 @dataclass(frozen=True)
@@ -87,9 +89,6 @@ class Processed:
     result: dict[str, Any]  # the /run per-conversation result, JSON-ready
     kept: Sequence[KeptRow] = ()
     dropped_count: int = 0
-    orchestrator_status: str | None = None
-    model_id: str | None = None
-    cost_usd: float = 0.0
     error_kind: str | None = None  # an exception class name, never a message
 
 
@@ -121,6 +120,20 @@ def kept_row(
         columns={k: v for k, v in record.items() if k in RECORD_COLUMNS},
         extras={name: record.get(name) for name in extra_field_names},
         output=dict(output),
+    )
+
+
+async def process_for_sync(
+    email: FetchedConversation, settings: Settings, mail: OutlookClient | None = None
+) -> Processed:
+    """Run one thread through the agents, and put the answer in the form the sync saves."""
+    result, kept = await run_thread(email, settings, mail)
+    return Processed(
+        status=result.status,
+        result=result.model_dump(mode="json"),
+        kept=[kept_row(k["record"], k["output"], EXTRA_FIELD_NAMES) for k in kept],
+        dropped_count=len(result.dropped),
+        error_kind=result.error if result.status == "failed" else None,
     )
 
 
@@ -280,7 +293,6 @@ class SyncService:
     tenant_slug: str
     mailbox: str
     folder: str
-    store_attachments: bool = True
     clock: Clock = utcnow
     #: Identifies this process in ``sync_state.lock_owner`` (a run adds its own token).
     owner_base: str = field(default_factory=lambda: f"{socket.gethostname()}:{os.getpid()}")
@@ -460,15 +472,15 @@ class SyncService:
                 )
             ).one()
         # The checkpoint is the "bookmark": how far we have already scanned.
-        floor = s.first_run_floor(source_created_at) or source_created_at
-        checkpoint = state.checkpoint_received_at or floor
+        # The first run starts from when the mail source was added: no backfill.
+        checkpoint = state.checkpoint_received_at or source_created_at
         resume = state.scan_resume_before
         overlap = timedelta(minutes=s.scan_overlap_minutes)
         budget = s.scan_max_pages
 
         def since() -> datetime:
             """Start slightly before the bookmark, to catch late-arriving mail."""
-            return max(checkpoint - overlap, floor)
+            return max(checkpoint - overlap, source_created_at)
 
         if resume is not None:
             done, oldest, _newest, pages = await self._scan(mail, source_id, since(), resume, budget, report)
@@ -748,11 +760,8 @@ class SyncService:
                     run_id=run_id,
                     conversation_id=conversation_id,
                     status=status,
-                    orchestrator_status=processed.orchestrator_status,
-                    model_id=processed.model_id,
                     records_kept=len(processed.kept) if status != "failed" else 0,
                     records_dropped=processed.dropped_count,
-                    cost_usd=_to_decimal(processed.cost_usd) or Decimal(0),
                 )
                 .returning(extraction_results.c.id)
             )
@@ -779,7 +788,6 @@ class SyncService:
             fetched=fetched,
             result=processed.result,
             email_ids=email_ids,
-            store_attachments=self.store_attachments,
             now=now,
         )
 
@@ -984,7 +992,7 @@ async def open_sync_service(
     async def mail_factory() -> AsyncIterator[MailSource]:
         """Open a fresh mailbox connection for each run."""
         async with OutlookClient(
-            app.outlook, max_attachment_bytes=app.max_attachment_bytes, immutable_ids=True
+            app.outlook, immutable_ids=True
         ) as client:
             yield client
 
@@ -998,7 +1006,6 @@ async def open_sync_service(
             tenant_slug=tenant_slug,
             mailbox=app.outlook.mailbox,
             folder=app.outlook.folder,
-            store_attachments=settings.storage.store_attachments,
         )
     finally:
         await engine.dispose()
@@ -1144,9 +1151,6 @@ async def sync_status(
 
 async def run_scheduler(settings: SyncSettings, stop: asyncio.Event) -> None:
     """The background job started by the API."""
-    from app.extraction.rules import CLIENT_SLUG
-    from app.pipeline import process_for_sync
-
     async def processor(fetched: FetchedConversation, mail: Any) -> Processed:
         """Send each thread through the agents."""
         return await process_for_sync(fetched, settings.app, mail)
@@ -1165,9 +1169,6 @@ def main() -> None:
 
     async def _main() -> None:
         """The async part of main()."""
-        from app.extraction.rules import CLIENT_SLUG
-        from app.pipeline import process_for_sync
-
         async def processor(fetched: FetchedConversation, mail: Any) -> Processed:
             """Send each thread through the agents."""
             return await process_for_sync(fetched, settings.app, mail)

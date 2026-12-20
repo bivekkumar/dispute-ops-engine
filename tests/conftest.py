@@ -59,6 +59,7 @@ class FakeModel:
         self.reply_error = reply_error
         self.calls: list[str] = []
         self.sent: list[Any] = []
+        self.supervisor_seen: list[Any] = []
 
     def with_structured_output(self, answer_type, **_kwargs):
         """Like LangChain: return something with ainvoke() that gives the answer type."""
@@ -115,6 +116,7 @@ class FakeSupervisor:
         fake = self.fake
         fake.calls.append("supervisor")
         fake.sent.extend(messages)
+        fake.supervisor_seen.extend(messages)
         if fake.supervisor_error:
             raise fake.supervisor_error
         if fake.garbled:
@@ -167,13 +169,7 @@ def conversation(
 @pytest.fixture
 def settings() -> config.Settings:
     """Settings for tests, independent of your .env file."""
-    return replace(
-        config.Settings(),
-        save_drafts_to_outlook=False,
-        ocr_max_pages=40,
-        extract_chunk_tokens=8_000,
-        extract_concurrency=3,
-    )
+    return replace(config.Settings(), save_drafts_to_outlook=False)
 
 
 @pytest.fixture

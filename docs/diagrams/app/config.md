@@ -6,12 +6,12 @@ Source: [app/config.py](../../../app/config.py)
 
 ```mermaid
 flowchart LR
-    ENV[".env file and environment variables"] --> H["_env() _int() _bool()<br/>_minutes_list() _at_least()"]
+    ENV[".env file and environment variables"] --> H["_env() _bool()"]
     H --> OS["OutlookSettings"]
-    H --> S["Settings<br/>models, limits"]
+    H --> S["Settings<br/>mailbox, model endpoint, draft switch"]
     H --> DB["DatabaseSettings"]
     H --> ST["StorageSettings"]
-    H --> SC["SchedulerSettings"]
+    H --> SC["SchedulerSettings<br/>on/off + fixed timings"]
     OS --> S
     S --> SY["SyncSettings"]
     DB --> SY

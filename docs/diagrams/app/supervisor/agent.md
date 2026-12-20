@@ -7,14 +7,17 @@ Source: [app/supervisor/agent.py](../../../../app/supervisor/agent.py)
 ```mermaid
 flowchart TD
     P["pipeline.run_thread()"] --> S["supervise()"]
-    S --> B["build_supervisor()<br/>create_agent + gate + turn limit"]
-    B --> M{"model chooses"}
+    S --> B["build_supervisor()<br/>create_agent"]
+    B --> L["turn_limit()"]
+    L --> G["gate_middleware()"]
+    G --> M{"model chooses"}
     M -->|extract_disputes| E["extraction agent"]
     M -->|draft_reply| R["reply agent"]
-    E --> M
-    R --> M
+    E --> L
+    R --> L
     M -->|done| C{"safety rules"}
-    C -->|failed or suspicious, not extracted| X["run_extraction()"]
+    L -->|over MAX_TURNS| C
+    C -->|failed, out of turns or suspicious, not extracted| X["run_extraction()"]
     C -->|suspicious| D["drop the draft"]
     C --> V["save_draft()"]
     X --> V

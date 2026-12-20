@@ -82,13 +82,17 @@ def _parse_time(raw: str) -> datetime:
     return datetime.fromisoformat(raw.replace("Z", "+00:00"))
 
 
+# Largest attachment downloaded. Keeps a huge scanned bundle out of memory.
+MAX_ATTACHMENT_BYTES = 5_000_000
+
+
 class OutlookClient:
     """The connection to one mailbox."""
     def __init__(
         self,
         settings: OutlookSettings,
         *,
-        max_attachment_bytes: int,
+        max_attachment_bytes: int = MAX_ATTACHMENT_BYTES,
         immutable_ids: bool = False,
     ) -> None:
         """Set up the connection."""
@@ -249,7 +253,6 @@ class OutlookClient:
         return FetchedConversation(
             bundle=ConversationBundle(
                 conversation_id=conversation_id,
-                channel="email",
                 subject=raw[0].get("subject"),
                 messages=messages,
             ),

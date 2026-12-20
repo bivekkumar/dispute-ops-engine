@@ -1,8 +1,8 @@
-# `app/reply/nodes.py`
+# `app/reply/agent.py`
 
-Write the draft, and save it if switched on. Nothing is sent.
+The reply agent: writes a draft, and saves it if switched on. Nothing is sent.
 
-Source: [app/reply/nodes.py](../../../../app/reply/nodes.py)
+Source: [app/reply/agent.py](../../../../app/reply/agent.py)
 
 ```mermaid
 flowchart TD

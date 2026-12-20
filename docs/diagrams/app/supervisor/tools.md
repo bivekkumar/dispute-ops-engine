@@ -11,7 +11,7 @@ flowchart TD
     EX --> ANS["answer()<br/>counts only to the supervisor"]
     B["draft_reply()"] --> B1{"suspicious or automated sender?"}
     B1 -->|yes| NO["refuse"]
-    B1 -->|no| W["reply.nodes.write_draft()"]
+    B1 -->|no| W["reply.agent.write_draft()"]
     W --> ANS
     NO --> ANS
 ```

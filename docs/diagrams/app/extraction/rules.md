@@ -14,6 +14,5 @@ flowchart TD
     DU -->|yes| SK["skip"]
     DU -->|no| F["add_fixed_values()"]
     F --> N["PORTAL_NAMES"]
-    N --> K["kept"]
-    K --> R["database_row()"] --> KR["sync.service.kept_row()"]
+    N --> K["kept: record + output"]
 ```

@@ -9,8 +9,10 @@ import pytest
 from conftest import OWN_ACCOUNT, FakeModel, conversation, record
 from langchain_core.messages import AIMessage
 
-from app.pipeline import process_for_sync, run_thread
-from app.supervisor.agent import MAX_TURNS
+from app.extraction import nodes
+from app.pipeline import run_thread
+from app.supervisor.agent import MAX_TURNS, TURN_LIMIT
+from app.sync.service import process_for_sync
 
 GOOD = record(utr="111111111111", bank_account_number=OWN_ACCOUNT, dispute_amount=("Rs. 500/-", 500.0))
 
@@ -91,6 +93,18 @@ def test_supervisor_cannot_loop_for_ever(settings, use_model):
     assert model.calls.count("supervisor") == MAX_TURNS
     assert model.calls.count("extract") == 1
     assert len(result.records) == 1
+    assert result.routing["reason"] == TURN_LIMIT
+
+
+def test_turn_limit_before_extraction_still_extracts(settings, use_model):
+    """Stuck on a refused tool, the supervisor never extracts; the rule does it instead."""
+    model = use_model(FakeModel(extract=False, records=[GOOD]))
+    model.plan = ["draft_reply"] * 10
+
+    result = run(conversation("no-reply@example.test"), settings)
+
+    assert result.routing["source"] == "fallback"
+    assert len(result.records) == 1
 
 
 def test_failed_draft_keeps_the_records(settings, use_model):
@@ -137,11 +151,12 @@ def test_agent_cannot_loop_for_ever(settings, use_model):
     assert model.calls.count("agent_turn") == 4
 
 
-def test_long_thread_is_split_into_parts(settings, use_model):
+def test_long_thread_is_split_into_parts(settings, use_model, monkeypatch):
     """Each part is extracted, and the same UTR counts once."""
     model = use_model(FakeModel(records=[GOOD]))
+    monkeypatch.setattr(nodes, "PART_TOKENS", 1_000)
 
-    result = run(conversation(body="hold the funds " * 500), replace(settings, extract_chunk_tokens=1_000))
+    result = run(conversation(body="hold the funds " * 500), settings)
 
     assert model.calls.count("extract") > 1
     assert len(result.records) == 1

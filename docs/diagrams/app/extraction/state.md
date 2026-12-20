@@ -6,10 +6,11 @@ Source: [app/extraction/state.py](../../../../app/extraction/state.py)
 
 ```mermaid
 flowchart LR
-    T["ThreadState"] --> E["ExtractionState"]
-    E --> F["files"]
-    E --> X["texts<br/>merged: newer replaces older"]
-    E --> R["records<br/>add_or_clear()"]
-    E --> M["messages<br/>add_messages"]
-    E --> C["turns, reread"]
+    IN["given: email, gate"] --> S["ExtractionState"]
+    S --> F["files"]
+    S --> X["texts<br/>merged: newer replaces older"]
+    S --> R["records<br/>add_or_clear()"]
+    S --> M["messages<br/>add_messages"]
+    S --> C["turns, reread"]
+    S --> O["ExtractionResult<br/>kept, dropped, warnings"]
 ```

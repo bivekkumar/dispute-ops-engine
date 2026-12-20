@@ -9,12 +9,12 @@ from __future__ import annotations
 from typing import Any
 
 from langchain.agents import create_agent
-from langchain.agents.middleware import ModelCallLimitMiddleware
-from langchain_core.messages import HumanMessage
+from langchain.agents.middleware import wrap_model_call
+from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.runnables import RunnableConfig
 
 from app.config import Settings
-from app.reply.nodes import save_draft
+from app.reply.agent import save_draft
 from app.shared import llm
 from app.shared.email import render_thread
 from app.shared.outlook import FetchedConversation
@@ -23,18 +23,28 @@ from app.supervisor.prompts import SUPERVISOR_PROMPT
 from app.supervisor.state import SupervisorState
 from app.supervisor.tools import TOOLS, run_extraction
 
+MODEL = "gpt-4o-mini"
 # The most times the supervisor may think about one thread.
 MAX_TURNS = 4
+TURN_LIMIT = "turn limit reached"
+
+
+@wrap_model_call
+async def turn_limit(request, handler):
+    """Stop the supervisor after MAX_TURNS turns. Treated like an unusable answer."""
+    if sum(isinstance(m, AIMessage) for m in request.messages) >= MAX_TURNS:
+        return AIMessage(TURN_LIMIT)
+    return await handler(request)
 
 
 def build_supervisor(gate: Gate, settings: Settings):
     """Create the agent. One per thread, because each thread has its own gate."""
     return create_agent(
-        llm.chat_model(settings.supervisor_model, settings),
+        llm.chat_model(MODEL, settings),
         tools=TOOLS,
         system_prompt=SUPERVISOR_PROMPT,
         state_schema=SupervisorState,
-        middleware=[llm.gate_middleware(gate), ModelCallLimitMiddleware(run_limit=MAX_TURNS)],
+        middleware=[turn_limit, llm.gate_middleware(gate)],
     )
 
 
@@ -46,7 +56,7 @@ async def supervise(email: FetchedConversation, gate: Gate, config: RunnableConf
 
     last = str(state["messages"][-1].content)
     reason, source = gate.restore(last), "supervisor"
-    unusable = last == llm.UNUSABLE
+    unusable = last in (llm.UNUSABLE, TURN_LIMIT)
     if unusable:
         source = "fallback"
     # Rule: if the supervisor failed, or the text looks like an injection, always extract.

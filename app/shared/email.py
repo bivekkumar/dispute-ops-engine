@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -37,7 +36,6 @@ class ConversationBundle(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     conversation_id: str
-    channel: Literal["email"] = "email"
     subject: str | None = None
     messages: list[SourceMessage] = Field(default_factory=list)
 

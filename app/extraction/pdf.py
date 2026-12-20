@@ -16,6 +16,9 @@ from app.shared.security import Gate
 # A page with fewer characters than this is treated as a picture.
 MIN_TEXT = 10
 DPI = 200
+VISION_MODEL = "gpt-4o"
+# Vision costs money per page, so each document gets at most this many.
+MAX_SCANNED_PAGES = 40
 
 
 # The shape of the vision model's answer.
@@ -36,10 +39,10 @@ async def read_pdf(
         document = pymupdf.open(stream=data, filetype="pdf")
     except pymupdf.FileDataError:
         return "", 1
-    if document.needs_pass:
-        return "", 1  # password-protected
     texts, unread, scans = [], 0, 0
     with document:
+        if document.needs_pass:
+            return "", 1  # password-protected
         for page in document:
             text = page.get_text().strip()
             if len(text) > MIN_TEXT and not force_vision:
@@ -47,8 +50,7 @@ async def read_pdf(
                 continue
             if not (text or page.get_images() or page.get_drawings()):
                 continue  # a truly blank page
-            # Vision costs money per page, so there is a limit (0 = no limit).
-            if settings.ocr_max_pages and scans >= settings.ocr_max_pages:
+            if scans >= MAX_SCANNED_PAGES:
                 unread += 1
                 continue
             scans += 1
@@ -57,7 +59,7 @@ async def read_pdf(
                 answer = await ask(
                     gate,
                     settings,
-                    settings.vision_model,
+                    VISION_MODEL,
                     Transcript,
                     VISION_PROMPT,
                     "Transcribe this page.",

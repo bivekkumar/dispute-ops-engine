@@ -31,14 +31,14 @@ flowchart LR
 
 **Reading the code?** Start with the supervisor,
 [agent.py](app/supervisor/agent.py) and its [tools](app/supervisor/tools.py), then
-[extraction](app/extraction/graph.py) and [reply](app/reply/nodes.py).
+[extraction](app/extraction/graph.py) and [reply](app/reply/agent.py).
 
 ## Agents
 
 The **supervisor is an autonomous agent** ([agent.py](app/supervisor/agent.py)). It has the extraction and
 reply agents as **tools**, and chooses which to call and in what order.
 
-| Agent | Decides | Does not | Default model |
+| Agent | Decides | Does not | Model |
 | --- | --- | --- | --- |
 | **Supervisor** ([app/supervisor](app/supervisor)) | extract, reply, both or neither | extract values or write replies | `gpt-4o-mini` |
 | **Extraction** ([app/extraction](app/extraction)) | whether a document must be read again with vision | keep or reject records | `gpt-4o` to extract, `gpt-4o-mini` as agent |
@@ -76,10 +76,10 @@ OpenAI-compatible model endpoint.
 
 | Capability | What it does |
 | --- | --- |
-| **Outlook integration** | Microsoft Graph with the client-credentials flow (application permission `Mail.Read`; `Mail.ReadWrite` only to save drafts). Reads one mailbox folder, groups messages into conversations (threads) and downloads PDF attachments up to `MAX_ATTACHMENT_BYTES`. |
-| **PDF text and scans** | Pages with a text layer are read directly. Scanned pages are rendered and transcribed by a vision model, at most `OCR_MAX_PAGES` per document. |
+| **Outlook integration** | Microsoft Graph with the client-credentials flow (application permission `Mail.Read`; `Mail.ReadWrite` only to save drafts). Reads one mailbox folder, groups messages into conversations (threads) and downloads PDF attachments up to 5 MB. |
+| **PDF text and scans** | Pages with a text layer are read directly. Scanned pages are rendered and transcribed by a vision model, at most 40 per document. |
 | **Unreadable pages** | Pages that cannot be read (over the limit, a bad answer, a password) are listed in `warnings` and mark the thread `needs_human_review`. They are never silently treated as blank. |
-| **Structured extraction** | Strict-JSON-schema calls fill one record per dispute. Long threads are split into parts of about `EXTRACT_CHUNK_TOKENS`, sent `EXTRACT_CONCURRENCY` at a time. |
+| **Structured extraction** | Strict-JSON-schema calls fill one record per dispute. Long threads are split into parts of about 8,000 tokens, three at a time. |
 | **Acme validation rules** | Plain code normalises amounts, dates and layer, checks ownership (Acme accounts, IFSC, `ZACME` virtual accounts), derives fields, de-duplicates, and keeps or drops each record with a reason. |
 | **Duplicate attachments** | Attachments in one conversation with identical bytes (same SHA-256) are read and extracted once, whatever their file names. Storage still keeps every copy. |
 | **Supervisor routing** | Each conversation goes to the extraction agent, the draft-reply agent, both or neither. |
@@ -138,9 +138,9 @@ to `dispute`, so it cannot propose changes elsewhere.
 | `sync_runs` | scheduler run | trigger, status, timings, counts, error kind |
 | `emails` | Outlook message (immutable Graph ID) | status, attempt count, next retry, claim lease |
 | `email_attempts` | processing attempt of one email | outcome and error kind |
-| `extraction_results` | processed conversation | status, kept and dropped counts, model, cost |
+| `extraction_results` | processed conversation | status, kept and dropped counts |
 | `stored_files` | object written to storage | key, kind, size, SHA-256, retention |
-| `dispute_records` | kept dispute record | typed fields, every `*_raw` text, tenant extras, the tenant's output |
+| `dispute_records` | kept dispute record | typed fields, every `*_raw` text, client extras, the record in the client's field names |
 
 **Email statuses:**
 
@@ -160,23 +160,24 @@ holds the extracted disputes themselves.
 ### 2.3 Object storage: MinIO locally, S3 in production
 
 The sync stores each conversation's **result JSON** (always) and its **PDF attachments**
-(`STORE_ATTACHMENTS=true`) through the S3 API.
+through the S3 API.
 
 Keys are built only from the tenant slug, a date, the app's own UUIDs and the file's SHA-256.
 Every key is checked against a strict pattern before use, so a file name, subject, UTR or
 account number cannot end up in a key:
 
 ```
-<S3_PREFIX><tenant>/results/YYYY/MM/DD/<result_id>.json
-<S3_PREFIX><tenant>/attachments/YYYY/MM/DD/<email_id>/<sha256>.pdf
+<client>/results/YYYY/MM/DD/<result_id>.json
+<client>/attachments/YYYY/MM/DD/<email_id>/<sha256>.pdf
 ```
 
 - File names live only inside the private result JSON object.
 - The object is written first, then its `stored_files` row in the same transaction that marks
   the email `done`. A row therefore always points at an object that exists.
-- **Retention:** PDFs are deleted after `RETENTION_ATTACHMENT_DAYS` (90) and result JSON after
-  `RETENTION_RESULT_DAYS` (180). The rows stay, marked `deleted_at`.
-- **Encryption:** set server-side encryption with `S3_SSE` (`AES256` or `aws:kms`) in production.
+- **Retention:** PDFs are deleted after 90 days and result JSON after 180. The rows stay, marked
+  `deleted_at`.
+- **Encryption:** set the bucket's default encryption. AWS S3 encrypts new objects by default; use
+  a KMS key there if your policy requires one.
 
 ### 2.4 When the tool-using agent runs
 
@@ -198,16 +199,16 @@ Fetches the newest messages (grouped into conversations), processes them and ret
 **It stores nothing:** no database, no object storage, and every call re-reads the mailbox from
 scratch.
 
-Optional request body (both fields default to the environment):
+Optional request body:
 
 ```json
 { "limit": 5, "lookback_days": 3 }
 ```
 
-| Field | Range | Default from |
+| Field | Range | Default |
 | --- | --- | --- |
-| `limit` (newest messages, grouped into conversations) | 1–100 | `PAGE_LIMIT` |
-| `lookback_days` | 1–365 | `LOOKBACK_DAYS` |
+| `limit` (newest messages, grouped into conversations) | 1–100 | 25 |
+| `lookback_days` | 1–365 | 7 |
 
 ### 3.2 Scheduled sync
 
@@ -217,11 +218,11 @@ The sync processes each email **once**, with retries, and stores the results.
 2. **Sweep** claims left by a crashed run and retry them.
 3. **Discover** new message IDs newest first, from just below the checkpoint. Insert them as
    `pending`; duplicates are ignored. A long backlog resumes on the next run.
-4. **Claim** whole threads, newest first, up to `SCHEDULE_EMAIL_LIMIT` emails. A thread is never
+4. **Claim** whole threads, newest first, up to 25 emails. A thread is never
    split across runs.
 5. **Process** each conversation with the same pipeline as `POST /run`. In one transaction,
    write the result row, the stored files and the kept records, and mark the emails `done`.
-6. **Retry** failures after 15, 30 and 60 minutes (`SCHEDULE_RETRY_BACKOFF_MINUTES`). After the
+6. **Retry** failures after 15, 30 and 60 minutes. After the
    last retry, the email becomes `needs_review`.
 7. **Retention** sweep of expired objects.
 
@@ -232,7 +233,7 @@ python -m app.sync.service --once
 ```
 
 It prints a JSON run report with the run status and the counts discovered, claimed, done and
-failed. Without `--once`, the same command loops every `SCHEDULE_INTERVAL_MINUTES`.
+failed. Without `--once`, the same command runs every 15 minutes.
 
 **Timer inside the API:** set `SCHEDULER_ENABLED=true` and start the API. The loop starts with
 the app and stops cleanly with it.
@@ -241,8 +242,7 @@ the app and stops cleanly with it.
 - With `SCHEDULER_ENABLED=false` (the default), only `POST /run` is active and no database or
   storage setting is read.
 
-The first run starts from `SCHEDULE_FIRST_RUN_FROM`: `now` means no backfill, or give an ISO
-date-time to backfill from.
+The first run starts from when the mailbox was first added: older mail is not processed.
 
 ---
 
@@ -300,7 +300,6 @@ Local storage settings in `.env`:
 ```
 S3_ENDPOINT_URL=http://127.0.0.1:9000
 S3_BUCKET=dispute-dev
-S3_ADDRESSING_STYLE=path
 ```
 
 Also set `S3_ACCESS_KEY_ID` and `S3_SECRET_ACCESS_KEY` to the local MinIO credentials.
@@ -389,56 +388,30 @@ For an unattended timer, set `SCHEDULER_ENABLED=true` and start the API as in §
 
 ## 6. Configuration
 
-All settings come from the environment, or from `.env` (an exported variable wins).
-`.env.example` lists every variable with comments. Never put real values in `.env.example`.
+Only what differs between installations comes from the environment, or from `.env` (an exported
+variable wins). `.env.example` lists every variable. Never put real values in `.env.example`.
 
-### Core: needed by every mode
+Fixed values are constants in the code, next to where they are used: the model of each agent, the
+limits on pages and attachments, the size of the parts of a long thread, and the sync's timings
+(in `SchedulerSettings`, [config.py](app/config.py)).
 
 | Variable | Purpose |
 | --- | --- |
 | `AZURE_TENANT_ID`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` | Azure app registration (client credentials) |
 | `OUTLOOK_MAILBOX`, `OUTLOOK_FOLDER` | Mailbox address and folder (default `Inbox`) |
 | `LLM_BASE_URL`, `LLM_API_KEY` | OpenAI or a compatible endpoint |
-| `EXTRACT_MODEL`, `VISION_MODEL` | Extraction and vision OCR (default `gpt-4o`) |
-| `AGENT_MODEL` | The extraction agent's tool loop (default `gpt-4o-mini`) |
-| `SUPERVISOR_MODEL`, `REPLY_MODEL` | Supervisor (default `gpt-4o-mini`) and draft-reply agent (`gpt-4o`) |
 | `SAVE_DRAFTS_TO_OUTLOOK` | Also save drafts to Outlook (default `false`; needs `Mail.ReadWrite`) |
-| `OCR_MAX_PAGES` | Scanned pages sent to vision per document (default 40; `0` = no cap). Text-layer pages are never capped. |
-| `EXTRACT_CHUNK_TOKENS`, `EXTRACT_CONCURRENCY` | Size of each part of a long thread, and how many at once (defaults 8000, 3) |
-| `PAGE_LIMIT`, `LOOKBACK_DAYS` | `POST /run` defaults: newest 25 messages (grouped into conversations), last 7 days |
-| `MAX_ATTACHMENT_BYTES` | Largest attachment downloaded (default 5 MB) |
+| `SCHEDULER_ENABLED` | Start the sync timer inside the API (default `false`) |
+| `DATABASE_URL` | Sync only: `postgresql+asyncpg://user:pass@host:port/db` |
+| `DB_SSL_MODE`, `DB_SSL_ROOT_CERT` | Sync only: `disable` locally; `verify-full` plus the managed Postgres CA bundle in production |
+| `S3_ENDPOINT_URL` | Sync only: MinIO URL locally; empty for AWS S3 |
+| `S3_REGION`, `S3_BUCKET` | Sync only: where files are stored |
+| `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | Sync only: set both, or neither to use the server's IAM role |
 
-### Database: sync and `/sync/status`
-
-| Variable | Purpose |
+| Model | Used by |
 | --- | --- |
-| `DATABASE_URL` | `postgresql+asyncpg://user:pass@host:port/db` |
-| `DB_SSL_MODE`, `DB_SSL_ROOT_CERT` | `disable` locally. `verify-full` plus the managed Postgres CA bundle in production. |
-
-### Object storage: sync only
-
-| Variable | Purpose |
-| --- | --- |
-| `S3_ENDPOINT_URL` | MinIO URL locally; empty for AWS S3 |
-| `S3_REGION`, `S3_BUCKET`, `S3_PREFIX` | Bucket, and an optional key prefix |
-| `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY` | Set both, or neither to use the server's IAM role |
-| `S3_ADDRESSING_STYLE` | `path` for MinIO, `auto` for AWS |
-| `S3_SSE`, `S3_KMS_KEY_ID` | Server-side encryption: empty, `AES256` or `aws:kms` |
-| `STORE_ATTACHMENTS` | Also store PDFs (default `true`; the result JSON is always stored) |
-| `RETENTION_ATTACHMENT_DAYS`, `RETENTION_RESULT_DAYS` | Days before stored objects are deleted (90, 180; `0` keeps them forever) |
-
-### Scheduler
-
-| Variable | Purpose |
-| --- | --- |
-| `SCHEDULER_ENABLED` | Start the timer inside the API (default `false`) |
-| `SCHEDULE_INTERVAL_MINUTES` | Minutes between run starts (default 15) |
-| `SCHEDULE_EMAIL_LIMIT` | Emails claimed per run, as whole threads (default 25) |
-| `SCHEDULE_RETRY_BACKOFF_MINUTES` | Waits between retries (default `15,30,60`) |
-| `SCHEDULE_LOCK_LEASE_MINUTES` | Run lock and claim lease, renewed while working (default 30) |
-| `SCHEDULE_SCAN_OVERLAP_MINUTES` | How far each scan re-reads below the checkpoint, for late mail (default 60) |
-| `SCHEDULE_SCAN_PAGE_SIZE`, `SCHEDULE_SCAN_MAX_PAGES` | Graph paging per run (defaults 50, 20) |
-| `SCHEDULE_FIRST_RUN_FROM` | `now`, or an ISO date-time to backfill from |
+| `gpt-4o-mini` | supervisor, extraction agent |
+| `gpt-4o` | extraction, reading scanned pages, reply |
 
 ---
 
@@ -447,12 +420,11 @@ All settings come from the environment, or from `.env` (an exported variable win
 ```
 app/
   pipeline.py       hands one thread to the supervisor
-  state.py          what travels through the graph
   main.py           HTTP routes
   config.py         settings
   supervisor/       agent, tools, state, prompts
   extraction/       graph, nodes, state, tools, pdf, schema, rules, prompts
-  reply/            nodes, prompts
+  reply/            agent, prompts
   shared/           llm, security, email, outlook, cleaners
   sync/             scheduled sync: service, tables, db, storage
 migrations/         Alembic revisions
@@ -478,7 +450,7 @@ security gate, client rules, draft saving and how the sync calls the graph. They
 - The reply agent does not look at Sent Items, so it can draft for a thread someone already answered.
 - Records are stored, not delivered to any downstream system.
 - Cost is not tracked.
-- A model answer cut off at the output limit fails the thread; lower `EXTRACT_CHUNK_TOKENS` if that happens.
+- A model answer cut off at the output limit fails the thread; lower `PART_TOKENS` in [nodes.py](app/extraction/nodes.py) if that happens.
 - Attachment de-duplication needs identical bytes.
 - Account matching is exact: spaces or hyphens in an account number cause a false `account_guard` drop.
 - The Graph token is renewed only between sync runs.

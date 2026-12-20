@@ -18,7 +18,7 @@ Start with the [end-to-end workflow](../WORKFLOW.md).
 | [app/main.py](app/main.md) | The web API. |
 | [app/pipeline.py](app/pipeline.md) | Hands one thread to the supervisor and collects the result. |
 | [app/reply/__init__.py](app/reply/__init__.md) | The reply agent's folder. |
-| [app/reply/nodes.py](app/reply/nodes.md) | Write the draft, and save it if switched on. Nothing is sent. |
+| [app/reply/agent.py](app/reply/agent.md) | The reply agent: writes a draft, and saves it if switched on. Nothing is sent. |
 | [app/reply/prompts.py](app/reply/prompts.md) | What the reply agent is told, and its signature. |
 | [app/shared/__init__.py](app/shared/__init__.md) | Code used by more than one agent. |
 | [app/shared/cleaners.py](app/shared/cleaners.md) | Small helpers that tidy values. Plain code. |
@@ -26,7 +26,6 @@ Start with the [end-to-end workflow](../WORKFLOW.md).
 | [app/shared/llm.py](app/shared/llm.md) | The only file that creates an AI model. |
 | [app/shared/outlook.py](app/shared/outlook.md) | Reads mail and saves drafts through Microsoft Graph. |
 | [app/shared/security.py](app/shared/security.md) | Checks everything sent to the AI model. |
-| [app/state.py](app/state.md) | The notebook shared with the extraction and reply agents. |
 | [app/supervisor/__init__.py](app/supervisor/__init__.md) | The supervisor agent's folder. |
 | [app/supervisor/agent.py](app/supervisor/agent.md) | The autonomous supervisor and its safety rules. |
 | [app/supervisor/prompts.py](app/supervisor/prompts.md) | What the supervisor is told. |
@@ -40,9 +39,10 @@ Start with the [end-to-end workflow](../WORKFLOW.md).
 | [migrations/env.py](migrations/env.md) | How Alembic connects and applies changes. |
 | [migrations/versions/0001_email_tracking.py](migrations/versions/0001_email_tracking.md) | The first database version. |
 | [migrations/versions/0002_dispute_records.py](migrations/versions/0002_dispute_records.md) | The second database version. |
+| [migrations/versions/0003_drop_unused_result_columns.py](migrations/versions/0003_drop_unused_result_columns.md) | The third database version. |
 | [tests/conftest.py](tests/conftest.md) | Shared fakes for the tests. |
-| [tests/test_graph.py](tests/test_graph.md) | Checks the whole workflow. |
 | [tests/test_outlook_drafts.py](tests/test_outlook_drafts.md) | Checks draft saving against a fake server. |
+| [tests/test_pipeline.py](tests/test_pipeline.md) | Checks the whole flow: the supervisor's choices, extraction, drafts. |
 | [tests/test_real_client.py](tests/test_real_client.md) | One run with the real LangChain model against a fake server. |
 | [tests/test_rules.py](tests/test_rules.md) | Checks the client rules. |
 | [tests/test_security.py](tests/test_security.md) | Checks the security gate. |

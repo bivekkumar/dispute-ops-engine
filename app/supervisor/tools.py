@@ -15,7 +15,7 @@ from langgraph.prebuilt import InjectedState
 from langgraph.types import Command
 
 from app.extraction.graph import build_extraction
-from app.reply.nodes import write_draft
+from app.reply.agent import write_draft
 from app.shared.outlook import FetchedConversation
 from app.shared.security import Gate
 

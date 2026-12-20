@@ -10,7 +10,7 @@ flowchart TD
     SAVE --> H["sha256_hex()"]
     H --> AK["attachment_key()"]
     SAVE --> RK["result_key()"]
-    AK --> CK["check_key(), normalize_prefix(), _slug(), _day()"]
+    AK --> CK["check_key(), _slug(), _day()"]
     RK --> CK
     AK --> LIVE{"_live_file_id()<br/>already stored?"}
     LIVE -->|no| PUT["S3ObjectStore.put()"]

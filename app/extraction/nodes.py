@@ -18,6 +18,10 @@ from app.extraction.tools import PREVIEW_CHARS, TOOLS
 from app.shared.email import render_thread
 from app.shared.llm import ask, ask_with_tools
 
+EXTRACT_MODEL = "gpt-4o"
+AGENT_MODEL = "gpt-4o-mini"
+# Long threads are cut into parts of about this many tokens.
+PART_TOKENS = 8_000
 # How many turns the agent gets before it loses its tools.
 MAX_AGENT_TURNS = 3
 # How much neighbouring parts repeat, so a record on a boundary is seen whole.
@@ -43,7 +47,7 @@ def split_into_parts(state: ExtractionState, config: RunnableConfig) -> list[Sen
 
     Later parts repeat the start of the emails, so shared details are not lost.
     """
-    size = config["configurable"]["settings"].extract_chunk_tokens * 3  # about 3 characters per token
+    size = PART_TOKENS * 3  # about 3 characters per token
     emails = render_thread(state["email"].bundle, full=True)
     whole = emails + "".join(
         f"\n\n--- Attachment {n}: {state['files'][n].file_name} ---\n{text}"
@@ -57,13 +61,17 @@ def split_into_parts(state: ExtractionState, config: RunnableConfig) -> list[Sen
 async def extract(part: dict[str, Any], config: RunnableConfig) -> dict[str, Any]:
     """Node: pull the dispute records out of one part."""
     settings = config["configurable"]["settings"]
-    answer = await ask(part["gate"], settings, settings.extract_model, Disputes, EXTRACT_PROMPT, part["text"])
+    answer = await ask(part["gate"], settings, EXTRACT_MODEL, Disputes, EXTRACT_PROMPT, part["text"])
     # The state adds these to the records from the other parts.
     return {"records": [flatten(r) for r in answer.disputes]}
 
 
 def check(state: ExtractionState) -> dict[str, Any]:
-    """Node: a meeting point after the parallel parts finish."""
+    """Node: a meeting point after the parallel parts finish.
+
+    It does nothing itself. LangGraph runs it once, after every part has been
+    extracted, so the next decision sees all the records together.
+    """
     return {}
 
 
@@ -86,7 +94,7 @@ async def agent(state: ExtractionState, config: RunnableConfig) -> dict[str, Any
         new = [SystemMessage(AGENT_PROMPT), HumanMessage(overview)]
     tools = TOOLS if turns < MAX_AGENT_TURNS else []
     answer = await ask_with_tools(
-        state["gate"], settings, settings.agent_model, tools, [*state.get("messages", []), *new]
+        state["gate"], settings, AGENT_MODEL, tools, [*state.get("messages", []), *new]
     )
     update = {"messages": [*new, answer], "turns": turns + 1}
     # Finished with better text in hand: forget the old records and extract again.

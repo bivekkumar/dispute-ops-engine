@@ -9,13 +9,14 @@ from langsmith import tracing_context
 from pydantic import BaseModel
 
 from app.config import Settings
-from app.extraction.rules import database_row
 from app.shared.outlook import FetchedConversation, OutlookClient
 from app.shared.security import Gate
 from app.supervisor.agent import supervise
-from app.sync.service import Processed
 
 log = logging.getLogger("app")
+
+# How many parts of a long thread are extracted at the same time.
+MAX_PARALLEL = 3
 
 
 # The outcome for one email thread.
@@ -45,7 +46,7 @@ async def run_thread(
     gate = Gate()
     config = {
         "configurable": {"settings": settings, "mail": mail},
-        "max_concurrency": settings.extract_concurrency,
+        "max_concurrency": MAX_PARALLEL,
         "recursion_limit": 40,
     }
     try:
@@ -75,16 +76,3 @@ async def run_thread(
         result.status = "empty"
     return result, kept
 
-
-async def process_for_sync(
-    email: FetchedConversation, settings: Settings, mail: OutlookClient | None = None
-) -> Processed:
-    """The same work, with the answer in the form the scheduled sync saves."""
-    result, kept = await run_thread(email, settings, mail)
-    return Processed(
-        status=result.status,
-        result=result.model_dump(mode="json"),
-        kept=[database_row(k) for k in kept],
-        dropped_count=len(result.dropped),
-        error_kind=result.error if result.status == "failed" else None,
-    )

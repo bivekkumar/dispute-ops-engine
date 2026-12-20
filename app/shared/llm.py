@@ -87,8 +87,13 @@ def gate_middleware(gate: Gate):
             else m
             for m in request.messages
         ]
+        # The note about placeholders goes after cleaning, which creates them.
+        system = request.system_message
+        if system is not None:
+            system = SystemMessage(gate.add_note(str(system.content)))
         # One tool at a time, so the reply can use what extraction found.
-        request = request.override(messages=safe, model_settings={"parallel_tool_calls": False})
+        settings = {**request.model_settings, "parallel_tool_calls": False}
+        request = request.override(messages=safe, system_message=system, model_settings=settings)
         try:
             response = await handler(request)
         except (ValueError, openai.LengthFinishReasonError):

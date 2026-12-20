@@ -96,19 +96,20 @@ Rules checked in code, whatever the supervisor decides:
 | No draft for suspicious text, even one already written | `draft_reply`, `supervise()` |
 | Suspicious text is always extracted | `supervise()` |
 | An unusable supervisor answer means: extract | `supervise()` |
-| At most 4 supervisor turns, and each agent runs once | `agent.py`, `tools.py` |
+| At most 4 supervisor turns; running out counts as an unusable answer | `agent.py` |
+| Each agent runs once | `tools.py` |
 | Drafts are saved only after every check, and never sent | `supervise()` |
 
 ## 4. What travels in the state
 
-| Written by | Fields |
-| --- | --- |
-| Caller | `email` (thread and PDF bytes), `gate` |
-| Supervisor | `messages`, `extracted`, `drafted`, `routing` |
-| Extraction | `kept`, `dropped`, `warnings` |
-| Reply | `draft_reply`, `draft_status`, `reply_error` |
+The supervisor and the extraction agent each keep their own state, so their chats never mix.
 
-Inside extraction there are also `files`, `texts`, `records`, `messages`, `turns` and `reread`.
+| State | Given | Working notes | Result |
+| --- | --- | --- | --- |
+| [SupervisorState](../app/supervisor/state.py) | `email`, `gate` | `messages`, `extracted`, `drafted` | `kept`, `dropped`, `warnings`, `draft_reply`, `reply_error` |
+| [ExtractionState](../app/extraction/state.py) | `email`, `gate` | `files`, `texts`, `records`, `messages`, `turns`, `reread` | `kept`, `dropped`, `warnings` |
+
+The reply agent reads the supervisor's state.
 
 ## 5. The security gate
 
@@ -134,7 +135,7 @@ flowchart TD
     A["timer or --once"] --> B["lock the mailbox source"]
     B --> C["find new message IDs"]
     C --> D["claim whole threads"]
-    D --> E["pipeline.process_for_sync()"]
+    D --> E["service.process_for_sync()"]
     E -->|success| F["files to S3"]
     F --> G["result and records to PostgreSQL"]
     E -->|failed| H["retry later, then needs_review"]

@@ -9,14 +9,13 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.prebuilt import ToolNode
 
 from app.extraction import nodes
-from app.extraction.state import ExtractionState
+from app.extraction.state import ExtractionResult, ExtractionState
 from app.extraction.tools import TOOLS
-from app.state import ThreadState
 
 
 def build_extraction():
     """Connect the extraction agent's nodes."""
-    graph = StateGraph(ExtractionState, output_schema=ThreadState)
+    graph = StateGraph(ExtractionState, output_schema=ExtractionResult)
     graph.add_node("read_documents", nodes.read_documents)
     graph.add_node("extract", nodes.extract)
     graph.add_node("check", nodes.check)

@@ -61,8 +61,8 @@ app = FastAPI(title="Dispute Extraction Engine", lifespan=lifespan)
 
 # Optional input of POST /run: how many emails, and how far back.
 class RunRequest(BaseModel):
-    limit: int | None = Field(default=None, ge=1, le=100)
-    lookback_days: int | None = Field(default=None, ge=1, le=365)
+    limit: int = Field(default=25, ge=1, le=100)
+    lookback_days: int = Field(default=7, ge=1, le=365)
 
 
 # The full reply of POST /run.
@@ -89,7 +89,7 @@ def health() -> dict[str, Any]:
 async def outlook_ping() -> dict[str, Any]:
     """GET /outlook/ping: check that we can reach the mailbox, without reading mail."""
     settings = load_settings()
-    async with OutlookClient(settings.outlook, max_attachment_bytes=settings.max_attachment_bytes) as client:
+    async with OutlookClient(settings.outlook) as client:
         try:
             return {"ok": True, **await client.ping()}
         except OutlookError as exc:
@@ -145,11 +145,11 @@ async def run(request: RunRequest | None = None) -> RunResponse:
 
     req = request or RunRequest()
 
-    async with OutlookClient(settings.outlook, max_attachment_bytes=settings.max_attachment_bytes) as client:
+    async with OutlookClient(settings.outlook) as client:
         try:
             conversations = await client.fetch(
-                limit=req.limit or settings.page_limit,
-                lookback_days=req.lookback_days or settings.lookback_days,
+                limit=req.limit,
+                lookback_days=req.lookback_days,
             )
         except OutlookError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

@@ -137,11 +137,8 @@ extraction_results = sa.Table(
     ),
     sa.Column("conversation_id", sa.Text, nullable=False),
     sa.Column("status", sa.Text, nullable=False),
-    sa.Column("orchestrator_status", sa.Text, nullable=True),
-    sa.Column("model_id", sa.Text, nullable=True),
     sa.Column("records_kept", sa.Integer, nullable=False, server_default="0"),
     sa.Column("records_dropped", sa.Integer, nullable=False, server_default="0"),
-    sa.Column("cost_usd", sa.Numeric(12, 6), nullable=False, server_default="0"),
     _now("created_at"),
     sa.CheckConstraint(_in("status", RESULT_STATUSES), name="status"),
     sa.Index("ix_extraction_results_conversation", "source_id", "conversation_id"),
@@ -268,7 +265,7 @@ stored_files = sa.Table(
     sa.Index("ix_stored_files_email", "email_id"),
 )
 
-# One row per kept dispute record (after the tenant's rules), one per UTR per
+# One row per kept dispute record (after the client rules), one per UTR per
 # conversation. Re-processing a conversation (a new message in the thread)
 # upserts on (source_id, conversation_id, utr): the newest extraction wins and
 # result_id moves to it. Dropped records are not stored here; they stay in the
@@ -329,10 +326,10 @@ dispute_records = sa.Table(
     sa.Column("virtual_bank_account_number", sa.Text, nullable=True),
     sa.Column("ifsc_code", sa.Text, nullable=True),
     sa.Column("dispute_source", sa.Text, nullable=True),
-    # The tenant's extra fields (Acme: district_name, address,
+    # The client's extra fields (Acme: district_name, address,
     # bank_complaint_number), so the table does not change per client.
     sa.Column("extra_fields", JSONB, nullable=False, server_default=sa.text("'{}'::jsonb")),
-    # Exactly what the tenant's to_output() produced (Acme portal names and
+    # The record with the client's own field names (Acme portal names and
     # static fields): the payload a downstream system would receive.
     sa.Column("output", JSONB, nullable=False),
     _now("created_at"),

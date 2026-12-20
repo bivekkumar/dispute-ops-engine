@@ -18,7 +18,6 @@ from app.shared.cleaners import (
     strip_or_none,
     upper,
 )
-from app.sync.service import KeptRow, kept_row
 
 CLIENT_SLUG = "acme"
 
@@ -39,7 +38,7 @@ STATIC_FIELDS = {
     "isCyber": "true",
 }
 
-# Extra fields this client wants, stored separately in the database.
+# Extra fields this client wants. The scheduled sync stores them separately.
 EXTRA_FIELD_NAMES = ("district_name", "address", "bank_complaint_number")
 
 # Our field name -> the client's field name.
@@ -146,7 +145,3 @@ def apply_rules(records: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], li
         kept.append({"record": final, "output": output})
     return kept, dropped
 
-
-def database_row(item: dict[str, Any]) -> KeptRow:
-    """Turn one kept record into the row the scheduled sync saves."""
-    return kept_row(item["record"], item["output"], EXTRA_FIELD_NAMES)
