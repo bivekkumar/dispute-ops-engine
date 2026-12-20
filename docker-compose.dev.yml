@@ -1,0 +1,58 @@
+# Local development only: PostgreSQL 18 (same major version as managed Postgres) and MinIO.
+# Never point anything in this file at managed Postgres or at real data. Both services listen
+# on 127.0.0.1 only, and the passwords below are throwaway local values.
+#
+#   docker compose -f docker-compose.dev.yml up -d
+#   docker compose -f docker-compose.dev.yml down        (stops, keeps data)
+#   docker compose -f docker-compose.dev.yml down -v     (stops, deletes local data)
+#
+# Postgres: 127.0.0.1:5433, database dispute_dev, user postgres / localdev
+#   DATABASE_URL=postgresql+asyncpg://postgres:localdev@127.0.0.1:5433/dispute_dev
+# MinIO: API 127.0.0.1:9000, console http://127.0.0.1:9001, localadmin / localadmin-secret
+
+name: dispute-dev
+
+services:
+  postgres:
+    image: postgres:18
+    container_name: dispute-pg-local
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: localdev
+      POSTGRES_DB: dispute_dev
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      # Postgres 18 images keep their data under /var/lib/postgresql/18/.
+      - pg-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d dispute_dev"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  minio:
+    # Docker Hub no longer serves older MinIO tags (2026-11-24); this release is
+    # the one verified locally. Never pull an unpinned "latest".
+    image: minio/minio:RELEASE.2025-09-07T16-13-09Z
+    container_name: dispute-minio-local
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: localadmin
+      MINIO_ROOT_PASSWORD: localadmin-secret
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  pg-data:
+    name: dispute-pg-local-data
+  minio-data:
+    name: dispute-minio-local-data

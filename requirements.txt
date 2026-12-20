@@ -1,0 +1,17 @@
+# Core engine: Outlook -> OCR -> LLM extraction -> tenant rules -> JSON
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+pydantic==2.10.4
+httpx==0.28.1
+openai==1.59.6
+pypdf==5.1.0
+pymupdf==1.25.1          # rasterises scanned pages for the vision OCR strategy
+tenacity==9.0.0
+python-dotenv==1.0.1
+
+# Tracking database (PostgreSQL) and object storage, for the scheduled sync.
+# Schema changes go through Alembic only: see migrations/README.md.
+sqlalchemy[asyncio]==2.1.4
+asyncpg==0.32.0
+alembic==1.20.0
+boto3==1.43.114          # S3 API: MinIO locally, the organisation's storage in production

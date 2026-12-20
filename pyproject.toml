@@ -1,0 +1,17 @@
+[project]
+name = "dispute-extraction-engine"
+version = "1.0.0"
+description = "Multi-agent system that triages dispute email: routes, extracts records and drafts replies."
+requires-python = ">=3.12"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["B905", "B007"]
